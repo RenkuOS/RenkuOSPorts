@@ -1,0 +1,112 @@
+From c3986a4f7dd92a52a3ab14ee9e5a5e77bc425259 Mon Sep 17 00:00:00 2001
+From: Janos Szenfner <szenfner@outlook.com>
+Date: Fri, 4 Dec 2026 23:27:10 +0100
+Subject: [PATCH] Haiku: don't open password dialogs for automatic joins
+
+Automatic joins are background retries started by net_server. When a
+remembered network has no usable password, opening the configuration
+dialog for every retry makes the dialog reappear after Cancel. A failed
+automatic join also must not repost itself with forceDialog.
+
+Mark join replies with device, network, and automatic state so
+net_server can suppress the affected automatic join until a user join
+succeeds. Send asynchronous replies as well as synchronous ones, but
+remove the password before replying because Haiku includes the original
+message in asynchronous replies.
+
+Assisted-by: Devin
+Signed-off-by: Janos Szenfner <szenfner@outlook.com>
+---
+ wpa_supplicant/wpa_gui-haiku/main_haiku.cpp | 50 ++++++++++++++++++---
+ 1 file changed, 43 insertions(+), 7 deletions(-)
+
+diff --git a/wpa_supplicant/wpa_gui-haiku/main_haiku.cpp b/wpa_supplicant/wpa_gui-haiku/main_haiku.cpp
+index 90c6538..8d20c16 100644
+--- a/wpa_supplicant/wpa_gui-haiku/main_haiku.cpp
++++ b/wpa_supplicant/wpa_gui-haiku/main_haiku.cpp
+@@ -29,6 +29,10 @@
+ #include "WirelessConfigDialog.h"
+ #include "WPASupplicant.h" // private header currently inside Haiku
+ 
++#ifndef kMsgWPAJoinNetworkReply
++#define kMsgWPAJoinNetworkReply 'WPAr'
++#endif
++
+ #include <new>
+ 
+ extern "C" {
+@@ -248,7 +252,16 @@ WPASupplicantApp::MessageReceived(BMessage *message)
+ 	switch (message->what) {
+ 		case kMsgWPAJoinNetwork:
+ 		{
++			bool automatic = message->GetBool("automatic", false);
+ 			if (_CheckAskForConfig(message)) {
++				if (automatic) {
++					// Automatic joins are background retries. They must not
++					// interrupt the user with a password dialog; net_server
++					// disables them after this reply until a user joins again.
++					_SendReplyIfNeeded(*message, B_NOT_ALLOWED);
++					return;
++				}
++
+ 				status_t status = wireless_config_dialog(*message);
+ 				if (status != B_OK) {
+ 					_SendReplyIfNeeded(*message, status);
+@@ -949,11 +962,13 @@ WPASupplicantApp::_FailedToJoin(const wpa_supplicant *interface,
+ 	leaveRequest.what = kMsgWPALeaveNetwork;
+ 	be_app->PostMessage(&leaveRequest);
+ 
+-	BMessage newJoinRequest = joinRequest;
+-	newJoinRequest.AddString("error",
+-		B_TRANSLATE("Failed to join network. (Incorrect password?)"));
+-	newJoinRequest.AddBool("forceDialog", true);
+-	be_app->PostMessage(&newJoinRequest);
++	if (!joinRequest.GetBool("automatic", false)) {
++		BMessage newJoinRequest = joinRequest;
++		newJoinRequest.AddString("error",
++			B_TRANSLATE("Failed to join network. (Incorrect password?)"));
++		newJoinRequest.AddBool("forceDialog", true);
++		be_app->PostMessage(&newJoinRequest);
++	}
+ }
+ 
+ 
+@@ -1067,12 +1082,33 @@ WPASupplicantApp::_NotifyInterfaceStateChanged(BMessage *message)
+ void
+ WPASupplicantApp::_SendReplyIfNeeded(BMessage &message, status_t status)
+ {
+-	if (!message.IsSourceWaiting())
++	if (!message.WasDelivered())
+ 		return;
+ 
+-	BMessage reply;
++	BMessage reply(message.what == kMsgWPAJoinNetwork
++		? kMsgWPAJoinNetworkReply : B_REPLY);
+ 	reply.AddInt32("status", status);
++
++	const char* device = NULL;
++	if (message.FindString("device", &device) == B_OK)
++		reply.AddString("device", device);
++	const char* name = NULL;
++	if (message.FindString("name", &name) == B_OK)
++		reply.AddString("name", name);
++	bool automatic = false;
++	if (message.FindBool("automatic", &automatic) == B_OK)
++		reply.AddBool("automatic", automatic);
++
++	// Asynchronous replies contain the original message in "_previous_".
++	// Don't send a password back to net_server only because it was needed
++	// here, for example one filled in from the keyring.
++	BString password;
++	bool hadPassword = message.FindString("password", &password) == B_OK;
++	if (hadPassword)
++		message.RemoveName("password");
+ 	message.SendReply(&reply);
++	if (hadPassword)
++		message.AddString("password", password);
+ }
+ 
+ 
+-- 
+2.43.0
+
