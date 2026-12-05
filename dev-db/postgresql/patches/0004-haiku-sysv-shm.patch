@@ -1,0 +1,423 @@
+From: Bob <bob@pop-os.lan>
+Date: Fri, 4 Dec 2026 23:55:00 -0500
+Subject: [PATCH] Fix the Haiku SysV shared-memory shim
+
+The HaikuPorts shim creates a private writable area and then clone_area()
+with B_CLONE_ADDRESS. Userspace clone rejects that spec. The kernel ORs
+B_SHARED_AREA on before the map fails, so a current kernel marks the area
+shared only as a side effect of a failed call. shmget ignores IPC_EXCL,
+IPC_STAT looks up the wrong area name, the size argument is a 32-bit int,
+and shmdt returns a raw status_t.
+
+Create the area cloneable, mark it shared with a same-team clone at a
+free address, delete that probe, and honor the SysV create/stat/detach
+calls the backend actually makes.
+--- a/src/backend/port/haiku/shm.c
++++ b/src/backend/port/haiku/shm.c
+@@ -1,7 +1,19 @@
+ /*-------------------------------------------------------------------------
+  *
+  * shm.c
+- *	  Haiku System V Shared Memory Emulation
++ *	  Haiku System V shared memory emulation
++ *
++ * A writable area without the kernel's B_SHARED_AREA bit is copy-on-write
++ * across fork(), so each backend would commit its own copy of the segment.
++ * clone_area() sets that bit on the source. Deleting the clone does not
++ * clear it. Userspace clone_area() does not implement B_CLONE_ADDRESS
++ * (only fork's vm_copy_area does, and in this team that VA is already
++ * occupied), so the marker clone has to land at a free address.
++ *
++ * get_area_info() masks protection with B_USER_AREA_FLAGS unless euid is 0,
++ * and that mask does not include B_SHARED_AREA. A successful clone_area()
++ * is the check that the segment will be shared. Root can see the bit and
++ * the create path fails closed when it is missing.
+  *
+  * Copyright (c) 1999-2001, Cyril VELTER
+  *
+@@ -10,135 +22,277 @@
+ 
+ #include <OS.h>
+ #include "postgres.h"
++
+ #include <errno.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
+ #include <sys/ipc.h>
+ 
+-/* Emulating SYS shared memory with beos areas. WARNING : fork clone
+-areas in copy on write mode */
++/* headers/private/system/vm_defs.h: B_SHARED_AREA is (1 << 13). */
++#define B_SHARED_AREA_BIT (1u << 13)
++
++static int
++shm_format_name(char *buf, size_t buflen, const char *fmt, long value)
++{
++	int			n;
++
++	n = snprintf(buf, buflen, fmt, value);
++	if (n < 0 || (size_t) n >= buflen)
++		return -1;
++	return 0;
++}
+ 
+-/* Detach from a shared mem area based on its address */
+ int
+-shmdt(char *shmaddr)
++shmdt(const void *shmaddr)
+ {
+-	/* Find area id for this address */
+-	area_id		s;
++	area_info	info;
++	area_id		id;
+ 
+-	s = area_for(shmaddr);
++	if (shmaddr == NULL)
++	{
++		errno = EINVAL;
++		return -1;
++	}
+ 
+-	/* Delete area */
+-	return delete_area(s);
++	/* Only detach a segment this shim created. Fork copies keep the name. */
++	id = area_for((void *) shmaddr);
++	if (id < 0 || get_area_info(id, &info) != B_OK
++		|| strncmp(info.name, "pgshm:", 6) != 0
++		|| delete_area(id) != B_OK)
++	{
++		errno = EINVAL;
++		return -1;
++	}
++	return 0;
+ }
+ 
+-/* Attach to an existing area */
+-int *
+-shmat(int memId, int m1, int m2)
++void *
++shmat(int memId, const void *addr, int flags)
+ {
+-	/* Get our team id */
+-	thread_info thinfo;
+-	team_info	teinfo;
+-	area_info	ainfo;
+-
+-	get_thread_info(find_thread(NULL), &thinfo);
+-	get_team_info(thinfo.team, &teinfo);
+-
+-	/* Get area teamid */
+-	if (get_area_info(memId, &ainfo) != B_OK)
+-		printf("AREA %d Invalide\n", memId);
++	area_info	info;
++	thread_info self;
++	team_info	team;
++	void	   *dest;
++	area_id		cloned;
+ 
+-	if (ainfo.team == teinfo.team)
++	(void) flags;
++
++	if (get_area_info(memId, &info) != B_OK)
+ 	{
+-		/*
+-		 * the area is already in our address space, just return the address
+-		 */
+-		return (int *) ainfo.address;
++		errno = EINVAL;
++		return (void *) -1;
+ 	}
+-	else
++
++	if (get_thread_info(find_thread(NULL), &self) != B_OK
++		|| get_team_info(self.team, &team) != B_OK)
+ 	{
+-		/*
+-		 * the area is not in our address space, clone it before and return
+-		 * the address
+-		 */
+-		area_id		narea;
++		errno = EINVAL;
++		return (void *) -1;
++	}
++
++	/* Already mapped here. A second clone would alias the same cache. */
++	if (info.team == team.team)
++	{
++		if (addr != NULL && addr != info.address)
++		{
++			errno = EINVAL;
++			return (void *) -1;
++		}
++		return info.address;
++	}
+ 
+-		narea = clone_area(ainfo.name, &(ainfo.address), B_CLONE_ADDRESS, B_READ_AREA | B_WRITE_AREA, memId);
+-		get_area_info(narea, &ainfo);
+-		return (int *) ainfo.address;
++	/*
++	 * Another team. Prefer the source VA so pointers inside the segment
++	 * stay valid. Fall back to any address only when the caller did not
++	 * request one, which is enough for the startup header probe.
++	 */
++	dest = (addr != NULL) ? (void *) addr : info.address;
++	cloned = clone_area(info.name, &dest, B_EXACT_ADDRESS,
++						B_READ_AREA | B_WRITE_AREA, memId);
++	if (cloned < 0 && addr == NULL)
++	{
++		dest = NULL;
++		cloned = clone_area(info.name, &dest, B_ANY_ADDRESS,
++							B_READ_AREA | B_WRITE_AREA, memId);
++	}
++	if (cloned < 0)
++	{
++		errno = EINVAL;
++		return (void *) -1;
+ 	}
++	return dest;
+ }
+ 
+-/* Control a shared mem area */
+ int
+-shmctl(int shmid, int flag, struct shmid_ds * dummy)
++shmctl(int shmid, int cmd, struct shmid_ds *buf)
+ {
+-	if (flag == IPC_RMID)
++	area_info	info;
++	status_t	status;
++
++	if (cmd == IPC_RMID)
+ 	{
+-		/* Delete the area */
+-		delete_area(shmid);
+-		return 0;
++		if (delete_area(shmid) == B_OK)
++			return 0;
++
++		/*
++		 * on_shmem_exit runs shmdt before IPC_RMID, so the id is often
++		 * already gone. That is a successful remove. A live area that
++		 * refuses the delete is not.
++		 */
++		if (get_area_info(shmid, &info) != B_OK)
++			return 0;
++		errno = EINVAL;
++		return -1;
+ 	}
+-	if (flag == IPC_STAT)
++
++	if (cmd == IPC_STAT)
+ 	{
+-		/* Find any SYSV area with the shmid in its name */
++		team_info	tinfo;
++		int32		team_cookie = 0;
+ 
+-		area_info	inf;
+-		team_info	infteam;
+-		int32		cookteam = 0;
+-		char		name[50];
++		if (buf == NULL)
++		{
++			errno = EINVAL;
++			return -1;
++		}
+ 
+-		sprintf(name, "SYSV_IPC %d", shmid);
++		status = get_area_info(shmid, &info);
++		if (status != B_OK)
++		{
++			/* Same-key area owned by another user: let the caller move on. */
++			errno = (status == B_NOT_ALLOWED) ? EACCES : EINVAL;
++			return -1;
++		}
+ 
+-		dummy->shm_nattch = 0;
++		buf->shm_segsz = (unsigned long) info.size;
++		buf->shm_nattch = 0;
+ 
+-		while (get_next_team_info(&cookteam, &infteam) == B_OK)
++		while (get_next_team_info(&team_cookie, &tinfo) == B_OK)
+ 		{
+-			int32		cook = 0;
++			area_info	ainfo;
++			ssize_t		area_cookie = 0;
+ 
+-			while (get_next_area_info(infteam.team, &cook, &inf) == B_OK)
++			while (get_next_area_info(tinfo.team, &area_cookie, &ainfo) == B_OK)
+ 			{
+-				if (strcmp(name, inf.name) == 0)
+-					dummy->shm_nattch++;
++				if (strcmp(ainfo.name, info.name) == 0)
++					buf->shm_nattch++;
+ 			}
+ 		}
+ 
+ 		errno = 0;
+ 		return 0;
+ 	}
++
+ 	errno = EINVAL;
+ 	return -1;
+ }
+ 
+-/* Get an area based on the IPC key */
+ int
+-shmget(int memKey, int size, int flag)
++shmget(int memKey, unsigned long size, int flag)
+ {
+-	char		nom[50];
+-	void	   *Address;
+-	area_id		parea;
+-	area_id     original;
+-	area_id     clone;
+-
+-	/* Area name */
+-	sprintf(nom, "SYSV_IPC_SHM : %d", memKey);
+-
+-	/* Find area */
+-	parea = find_area(nom);
+-
+-	/* area exist, just return its id */
+-	if (parea != B_NAME_NOT_FOUND)
+-		return parea;
++	char		name[B_OS_NAME_LENGTH];
++	char		probe_name[B_OS_NAME_LENGTH];
++	void	   *address;
++	area_info	info;
++	area_id		existing;
++	area_id		created;
++	area_id		probe;
++	unsigned long bytes;
++	unsigned long page;
++
++	if (shm_format_name(name, sizeof(name), "pgshm:%ld", (long) memKey) < 0)
++	{
++		errno = EINVAL;
++		return -1;
++	}
++
++	existing = find_area(name);
++	if (existing >= 0)
++	{
++		if ((flag & IPC_EXCL) != 0)
++		{
++			errno = EEXIST;
++			return -1;
++		}
++		return existing;
++	}
++
++	if ((flag & IPC_CREAT) == 0)
++	{
++		errno = ENOENT;
++		return -1;
++	}
++
++	page = (unsigned long) B_PAGE_SIZE;
++	if (size == 0)
++		bytes = page;
++	else if (page == 0 || size > (unsigned long) -1 - (page - 1))
++	{
++		errno = EINVAL;
++		return -1;
++	}
++	else
++		bytes = (size + page - 1) & ~(page - 1);
+ 
+-	/* area does not exist and no creation is requested : error */
+-	if (flag == 0)
++	address = NULL;
++	created = create_area(name, &address, B_ANY_ADDRESS, (size_t) bytes,
++						  B_NO_LOCK,
++						  B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA);
++	if (created < 0)
++	{
++		errno = (created == B_NO_MEMORY) ? ENOMEM : EINVAL;
+ 		return -1;
++	}
+ 
+ 	/*
+-	 * area does not exist and its creation is requested, create it (be sure
+-	 * to have a 4ko multiple size
++	 * Names are not exclusive. If another create won the same name, drop
++	 * ours. IPC_EXCL must not hand back the existing id.
+ 	 */
+-	original = create_area(nom, &Address, B_ANY_ADDRESS, ((size / 4096) + 1) * 4096, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
++	existing = find_area(name);
++	if (existing >= 0 && existing != created)
++	{
++		delete_area(created);
++		if ((flag & IPC_EXCL) != 0)
++		{
++			errno = EEXIST;
++			return -1;
++		}
++		return existing;
++	}
++
++	if (shm_format_name(probe_name, sizeof(probe_name), "pgprobe:%ld",
++						(long) created) < 0)
++	{
++		delete_area(created);
++		errno = EINVAL;
++		return -1;
++	}
+ 
+-	clone = clone_area(nom, &Address, B_CLONE_ADDRESS, B_READ_AREA | B_WRITE_AREA, original);
++	/*
++	 * Same-team clone at a free address sets B_SHARED_AREA on the source.
++	 * The probe is deleted so it is not a second mapping of the cache.
++	 */
++	address = NULL;
++	probe = clone_area(probe_name, &address, B_ANY_ADDRESS,
++					   B_READ_AREA | B_WRITE_AREA, created);
++	if (probe < 0 || delete_area(probe) != B_OK)
++	{
++		delete_area(created);
++		errno = ENOSYS;
++		return -1;
++	}
+ 
+-	return original;
++	if (geteuid() == 0)
++	{
++		if (get_area_info(created, &info) != B_OK
++			|| (info.protection & B_SHARED_AREA_BIT) == 0)
++		{
++			delete_area(created);
++			errno = ENOSYS;
++			return -1;
++		}
++	}
+ 
++	return created;
+ }
+--- a/src/include/port/haiku.h
++++ b/src/include/port/haiku.h
+@@ -3,14 +3,19 @@
+ /* Haiku doesn't have all the required getrusage fields */
+ //#undef HAVE_GETRUSAGE
+ 
+-/* Haiku doesn't implement shared memory as needed*/
++/*
++ * Haiku has no SysV shared memory. sysv_shmem.c calls these directly.
++ * This header is included from pg_config_os.h before <stddef.h> and
++ * <sys/types.h>, so the arguments stay plain types: unsigned long matches
++ * size_t on Haiku, and int matches key_t.
++ */
+ struct shmid_ds
+ {
+-	int			dummy;
++	unsigned long shm_segsz;
+ 	int			shm_nattch;
+ };
+ 
+-int			shmdt(char *shmaddr);
+-int		   *shmat(int memId, int m1, int m2);
+-int			shmctl(int shmid, int flag, struct shmid_ds * dummy);
+-int			shmget(int memKey, int size, int flag);
++int			shmdt(const void *shmaddr);
++void	   *shmat(int memId, const void *addr, int flags);
++int			shmctl(int shmid, int cmd, struct shmid_ds *buf);
++int			shmget(int memKey, unsigned long size, int flag);
