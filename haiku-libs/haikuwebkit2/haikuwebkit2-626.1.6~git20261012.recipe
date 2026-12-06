@@ -1,0 +1,140 @@
+SUMMARY="Experimental WebKit2 (multi-process) build of HaikuWebKit, with MiniBrowser"
+DESCRIPTION="
+The haiku-webkit2 branch of HaikuWebKit: the WebKit2 API with separate \
+WebProcess and NetworkProcess executables, and the MiniBrowser test \
+browser. This is an early alpha port, packaged for testing only.
+
+Everything is installed in a private directory (apps/HaikuWebKit2), \
+so it can be installed next to the haikuwebkit (WebKitLegacy) package, \
+whose libJavaScriptCore has the same soname but a different ABI."
+HOMEPAGE="https://codeberg.org/haiku/haikuwebkit/src/branch/haiku-webkit2"
+COPYRIGHT="1998-2026 Apple Inc., Google Inc., Sony, Samsung, Igalia, et al"
+LICENSE="GNU LGPL v2
+	GNU LGPL v2.1
+	MIT"
+REVISION="1"
+# Branch haiku-webkit2 at 90e4d4e60b5dd8b3161e8f16e6c827a05b261ead (2026-10-12),
+# upstream WebKit 626.1.6. The tarball holds only what the build reads, like
+# Haiku's own WebKit release tarballs, and was made with
+#   git archive --format=tar.gz --prefix=haikuwebkit/ $srcGitRev \
+#     CMakeLists.txt Configurations README.markdown Source Tools
+srcGitRev="90e4d4e60b5dd8b3161e8f16e6c827a05b261ead"
+SOURCE_URI="https://github.com/DruSatori/RenkuOSPorts/releases/download/haikuwebkit-90e4d4e60b5d/haikuwebkit-90e4d4e60b5d.tar.gz"
+SOURCE_FILENAME="haikuwebkit2-$portVersion.tar.gz"
+CHECKSUM_SHA256="b4aad3ed0ae0fcd70be02c94d0814375ca9e7b794749842c25e7f479c7ee09e7"
+SOURCE_DIR="haikuwebkit"
+PATCHES="haikuwebkit2-$portVersion.patchset"
+
+ARCHITECTURES="?x86_64 ?arm64"
+
+PROVIDES="
+	haikuwebkit2 = $portVersion
+	app:MiniBrowser = $portVersion
+	"
+REQUIRES="
+	haiku
+	lib:libatomic
+	lib:libavif
+	lib:libcurl
+	lib:libEGL
+	lib:libexecinfo
+	lib:libglesv2
+	lib:libicuuc >= 74
+	lib:libgpg_error
+	lib:libjpeg
+	lib:liblcms2
+	lib:libpng16
+	lib:libpsl
+	lib:libsqlite3
+	lib:libssl
+	lib:libwebp
+	lib:libwoff2dec
+	lib:libxml2
+	lib:libxslt
+	lib:libz
+	"
+
+BUILD_REQUIRES="
+	haiku_devel
+	gcc_syslibs
+	gcc_syslibs_devel
+	devel:libavif >= 16
+	devel:libcurl
+	devel:libEGL
+	devel:libexecinfo
+	devel:libglesv2
+	devel:libicuuc >= 74
+	devel:libjpeg
+	devel:liblcms2
+	devel:libpng16
+	devel:libpsl
+	devel:libsqlite3
+	devel:libssl >= 3
+	devel:libwebp >= 7
+	devel:libwoff2dec
+	devel:libxml2
+	devel:libxslt
+	devel:libz
+	"
+BUILD_PREREQUIRES="
+	cmd:bison
+	cmd:cmake
+	cmd:flex
+	cmd:gcc
+	cmd:gperf
+	cmd:llvm_ar
+	cmd:m4
+	cmd:make
+	cmd:ninja
+	cmd:perl
+	cmd:pkg_config
+	cmd:python3
+	cmd:ruby
+	cmd:which
+	"
+
+# Private prefix: WebKit finds WebProcess and NetworkProcess in ../bin
+# relative to libWebKit (Shared/haiku/ProcessExecutablePathHaiku.cpp).
+webkit2Dir="$appsDir/HaikuWebKit2"
+
+BUILD()
+{
+	export DISABLE_ASLR=1
+	export PKG_CONFIG_LIBDIR="`finddir B_SYSTEM_DIRECTORY`/$relativeDevelopLibDir/pkgconfig"
+	# cmake and ninja directly instead of build-webkit: build-webkit forces
+	# DEVELOPER_MODE (warnings as errors) and adds a quoting layer for the rpath.
+	# asm LLInt plus baseline and DFG JIT (the patchset makes JSC build them on
+	# Haiku arm64; x86_64 has them upstream); FTL, sampling profiler and
+	# WebAssembly stay off.
+	cmake -S . -B WebKitBuild/Release -G Ninja \
+		-DPORT=Haiku \
+		-DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_INSTALL_PREFIX="$webkit2Dir" \
+		-DCMAKE_INSTALL_RPATH='$ORIGIN/../lib' \
+		-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+		-DCMAKE_CXX_FLAGS='-ftrack-macro-expansion=0 --param ggc-min-expand=10' \
+		-DENABLE_C_LOOP=OFF -DENABLE_JIT=ON -DENABLE_DFG_JIT=ON \
+		-DENABLE_FTL_JIT=OFF -DENABLE_SAMPLING_PROFILER=OFF \
+		-DENABLE_WEBASSEMBLY=OFF
+	# Memory: haiku devs report ~32 GB needed at full parallelism; the build VM has 24 GB.
+	ninja -C WebKitBuild/Release -j6
+}
+
+INSTALL()
+{
+	ninja -C WebKitBuild/Release install
+	# WebKit takes a local file's type from its BEOS:TYPE attribute
+	# (MIMETypeRegistry::mimeTypeForPath). Packaging's mimeset sniffs Main.html as
+	# text/plain, which leaves the Web Inspector blank, so type the frontend first
+	# (mimeset keeps existing types).
+	local inspectorDir="$webkit2Dir/data/WebKit/inspector"
+	local ext type
+	for ext in html:text/html js:text/javascript css:text/css svg:image/svg+xml; do
+		type=${ext#*:}
+		find "$inspectorDir" -type f -name "*.${ext%%:*}" \
+			-exec addattr -t mime BEOS:TYPE "$type" {} +
+	done
+	# MiniBrowser has no install rule (Tools/MiniBrowser/haiku/CMakeLists.txt).
+	cp WebKitBuild/Release/bin/MiniBrowser "$webkit2Dir/bin/"
+	addAppDeskbarSymlink "$webkit2Dir/bin/MiniBrowser"
+}
