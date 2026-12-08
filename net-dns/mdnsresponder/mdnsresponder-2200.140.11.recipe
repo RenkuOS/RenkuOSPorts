@@ -21,7 +21,8 @@ To browse for services running on the current machine:
 > dns-sd -lo -B _services._dns-sd._udp.
 "
 HOMEPAGE="https://developer.apple.com/bonjour/"
-COPYRIGHT="2003-2024 Apple Inc."
+COPYRIGHT="2003-2024 Apple Inc.
+	2026 Ian Dumych"
 LICENSE="
 	Apache v2
 	BSD (3-clause)
