@@ -381,3 +381,39 @@ index 8e8133c..f664c3d 100644
 -- 
 2.56.1
 
+From d6b286923f571fdd487ad05ec5a35f7b25ebfbed Mon Sep 17 00:00:00 2001
+From: Ian Dumych <idumych@gmail.com>
+Date: Tue, 8 Dec 2026 14:23:46 -0800
+Subject: [PATCH] mDNSPosix: bind the multicast socket of every interface on
+ Haiku
+
+mdnsd opens one socket per interface, each bound to INADDR_ANY:5353.
+Haiku, like BSD, lets a second socket bind the same address only if
+both set SO_REUSEPORT; with SO_REUSEADDR alone every interface after
+the first failed with "bind: Address already in use" and mdnsd
+neither listened nor announced on it.
+---
+ mDNSPosix/mDNSPosix.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/mDNSPosix/mDNSPosix.c b/mDNSPosix/mDNSPosix.c
+index c9636ce..ef6d9e3 100644
+--- a/mDNSPosix/mDNSPosix.c
++++ b/mDNSPosix/mDNSPosix.c
+@@ -1135,7 +1135,12 @@ mDNSlocal int SetupSocket(struct sockaddr *intfAddr, mDNSIPPort port, int interf
+         // to bind to the socket. Our suggestion was to switch the order in which
+         // SO_REUSEPORT and SO_REUSEADDR was tested so that SO_REUSEADDR stays on
+         // top and SO_REUSEPORT to be used only if SO_REUSEADDR doesn't exist.
+-        #if defined(SO_REUSEADDR) && !defined(__MAC_OS_X_VERSION_MIN_REQUIRED)
++        #if defined(__HAIKU__)
++        // Haiku follows BSD: a second socket bound to the same address (here
++        // INADDR_ANY:5353, one socket per interface) needs SO_REUSEPORT on
++        // both, SO_REUSEADDR alone makes the bind fail with EADDRINUSE.
++        err = setsockopt(*sktPtr, SOL_SOCKET, SO_REUSEPORT, &kOn, sizeof(kOn));
++        #elif defined(SO_REUSEADDR) && !defined(__MAC_OS_X_VERSION_MIN_REQUIRED)
+         err = setsockopt(*sktPtr, SOL_SOCKET, SO_REUSEADDR, &kOn, sizeof(kOn));
+         #elif defined(SO_REUSEPORT)
+         err = setsockopt(*sktPtr, SOL_SOCKET, SO_REUSEPORT, &kOn, sizeof(kOn));
+-- 
+2.56.1
+
