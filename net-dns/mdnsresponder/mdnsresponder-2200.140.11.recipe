@@ -1,6 +1,9 @@
 SUMMARY="ZeroConf a.k.a Bonjour a.k.a. mDNS + DNS-SD"
 DESCRIPTION="Apple's Open Source DNS Service Discovery Collection
 
+The mdnsd daemon is started at boot by the launch_daemon, once the network \
+is up.
+
 Quick usage guide:
 
 To \"advertize\" Haiku's sshd service:
@@ -23,13 +26,14 @@ LICENSE="
 	Apache v2
 	BSD (3-clause)
 	"
-REVISION="1"
+REVISION="2"
 SOURCE_URI="https://github.com/apple-oss-distributions/mDNSResponder/archive/mDNSResponder-$portVersion.tar.gz"
 CHECKSUM_SHA256="f52963497e8baf650e6640fb5769ffbad7c6e45eea833dec2a0ca86a3ca55928"
 SOURCE_DIR="mDNSResponder-mDNSResponder-$portVersion"
 PATCHES="mdnsresponder-$portVersion.patchset"
 
 ADDITIONAL_FILES="
+	mdnsd.launch.in
 	mdnsresponder-finish-setup.sh
 	"
 
@@ -100,7 +104,8 @@ REQUIRES_tools="
 BUILD()
 {
  	# Parallel builds can fail sometimes (even if rarely), so no $jobArgs here.
-	make -C mDNSPosix
+	# CommonServices.h typedefs bool, which C23 (GCC 15's default) forbids
+	make -C mDNSPosix CC="gcc -std=gnu17"
 }
 
 INSTALL()
@@ -138,19 +143,16 @@ INSTALL()
 	install -Dm 0755 $portDir/additional-files/mdnsresponder-finish-setup.sh \
 		$postInstallDir/mdnsresponder-finish-setup.sh
 
-	# ToDo (launch_daemon integration): figure out why the following doesn't works as intended.
-
-#	mkdir -p $dataDir/launch
-#
-#	echo "target desktop {
-#	service mDNSResponder {
-#		launch $commandBinDir/mdnsd
-#		if not file_exists ~/config/settings/mdnsd_disable_autostart
-#		# "if not setting ~/config/settings/mdnsd disable_autostart" instead?
-#		no_safemode
-#		legacy
-#		on network_available
-#	}
-#}
-#" > $dataDir/launch/mDNSResponder
+	# Start mdnsd at boot, once a network interface is up and configured:
+	# mdnsd on Haiku doesn't notice interfaces that come up later. This is a
+	# user session job: in the system launch_daemon, network_available never
+	# fires (it subscribes to network notifications at boot, before the
+	# network stack is there to provide them). -debug keeps mdnsd in the
+	# foreground, so that the launch_daemon can track it.
+	if [ -z "$commandSuffix" ]; then
+		mkdir -p $dataDir/user_launch
+		sed -e "s|@MDNSD_BIN@|$commandBinDir/mdnsd|" \
+			$portDir/additional-files/mdnsd.launch.in \
+			> $dataDir/user_launch/mdnsd
+	fi
 }
