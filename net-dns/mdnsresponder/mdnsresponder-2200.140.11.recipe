@@ -1,6 +1,9 @@
 SUMMARY="ZeroConf a.k.a Bonjour a.k.a. mDNS + DNS-SD"
 DESCRIPTION="Apple's Open Source DNS Service Discovery Collection
 
+The mdnsd daemon is started at boot by the launch_daemon, once the network \
+is up.
+
 Quick usage guide:
 
 To \"advertize\" Haiku's sshd service:
@@ -8,8 +11,8 @@ To \"advertize\" Haiku's sshd service:
 > mdnsd # if it is not running already.
 > dns-sd -R \$(hostname) _ssh \"\" 22
 
-To browse for any services in the local network (doesn't works yet on Haiku, but you can try
-the command on your Linux/*BSD of choice):
+To browse for any services in the local network (needs a system that sends \
+multicast out of the right interface, RenkuOS/Source#1112):
 
 > dns-sd -lo -B _services._dns-sd._udp.
 
@@ -18,19 +21,23 @@ To browse for services running on the current machine:
 > dns-sd -lo -B _services._dns-sd._udp.
 "
 HOMEPAGE="https://developer.apple.com/bonjour/"
-COPYRIGHT="2003-2024 Apple Inc."
+COPYRIGHT="2003-2024 Apple Inc.
+	2026 Ian Dumych"
 LICENSE="
 	Apache v2
 	BSD (3-clause)
+	MIT
 	"
-REVISION="1"
+REVISION="2"
 SOURCE_URI="https://github.com/apple-oss-distributions/mDNSResponder/archive/mDNSResponder-$portVersion.tar.gz"
 CHECKSUM_SHA256="f52963497e8baf650e6640fb5769ffbad7c6e45eea833dec2a0ca86a3ca55928"
 SOURCE_DIR="mDNSResponder-mDNSResponder-$portVersion"
 PATCHES="mdnsresponder-$portVersion.patchset"
 
 ADDITIONAL_FILES="
+	mdnsd.launch.in
 	mdnsresponder-finish-setup.sh
+	nss_mdnsd.c
 	"
 
 ARCHITECTURES="all !x86_gcc2"
@@ -41,6 +48,14 @@ commandSuffix=$secondaryArchSuffix
 if [ "$targetArchitecture" = x86_gcc2 ]; then
 	commandBinDir=$prefix/bin
 	commandSuffix=
+fi
+
+# getaddrinfo() looks up names in .local through mdnsd (nss_mdnsd.c), if
+# nsswitch.conf names the source. Keep a file the user already has.
+if [ -z "$secondaryArchSuffix" ]; then
+	GLOBAL_WRITABLE_FILES="
+		settings/network/nsswitch.conf keep-old
+		"
 fi
 
 # Needed to make sure /var/run/ exists before running cmd:mdnsd (uses it for its PID file)
@@ -60,7 +75,7 @@ PROVIDES="
 	cmd:mdnsd$commandSuffix
 	cmd:dns_sd$commandSuffix
 	lib:libdns_sd$secondaryArchSuffix
-	lib:libnss_mdnsd$secondaryArchSuffix
+	lib:nss_mdnsd$secondaryArchSuffix
 	devel:libdns_sd$secondaryArchSuffix
 	"
 
@@ -100,7 +115,14 @@ REQUIRES_tools="
 BUILD()
 {
  	# Parallel builds can fail sometimes (even if rarely), so no $jobArgs here.
-	make -C mDNSPosix
+	# CommonServices.h typedefs bool, which C23 (GCC 15's default) forbids
+	make -C mDNSPosix CC="gcc -std=gnu17"
+
+	# the resolver's "mdnsd" hosts source, a NetBSD style nsswitch module
+	gcc -std=gnu17 -Wall -O2 -fPIC -shared -I mDNSShared \
+		-o mDNSPosix/build/prod/nss_mdnsd.so.0 \
+		$portDir/additional-files/nss_mdnsd.c \
+		-L mDNSPosix/build/prod -ldns_sd -lnetwork
 }
 
 INSTALL()
@@ -121,10 +143,13 @@ INSTALL()
 	install -m 0755 -T mDNSPosix/build/prod/mDNSProxyResponderPosix $commandBinDir/mDNSProxyResponder
 	install -m 0755 -T mDNSPosix/build/prod/mDNSResponderPosix $commandBinDir/mDNSResponder
 
-	# ToDo: Name Service Switch (needs changes on Haiku's side).
-	# install -m 0644 mDNSPosix/build/prod/nss_mdnsd.so.0 $libDir
-	# ln -sr $libDir/nss_mdnsd.so.0 $libDir/nss_multicast_dns.so.0
-	# install -m 0644 etc/nsswitch.conf $docDir/nsswitch.conf.example
+	# Name Service Switch: the resolver loads nss_<source>.so.0
+	install -m 0644 mDNSPosix/build/prod/nss_mdnsd.so.0 $libDir
+	if [ -z "$secondaryArchSuffix" ]; then
+		mkdir -p $settingsDir/network
+		echo "hosts: files mdnsd [NOTFOUND=return] dns" \
+			> $settingsDir/network/nsswitch.conf
+	fi
 
 	# Standalone tools package
 	packageEntries tools \
@@ -138,19 +163,16 @@ INSTALL()
 	install -Dm 0755 $portDir/additional-files/mdnsresponder-finish-setup.sh \
 		$postInstallDir/mdnsresponder-finish-setup.sh
 
-	# ToDo (launch_daemon integration): figure out why the following doesn't works as intended.
-
-#	mkdir -p $dataDir/launch
-#
-#	echo "target desktop {
-#	service mDNSResponder {
-#		launch $commandBinDir/mdnsd
-#		if not file_exists ~/config/settings/mdnsd_disable_autostart
-#		# "if not setting ~/config/settings/mdnsd disable_autostart" instead?
-#		no_safemode
-#		legacy
-#		on network_available
-#	}
-#}
-#" > $dataDir/launch/mDNSResponder
+	# Start mdnsd at boot, once a network interface is up and configured:
+	# mdnsd on Haiku doesn't notice interfaces that come up later. This is a
+	# user session job: in the system launch_daemon, network_available never
+	# fires (it subscribes to network notifications at boot, before the
+	# network stack is there to provide them). -debug keeps mdnsd in the
+	# foreground, so that the launch_daemon can track it.
+	if [ -z "$commandSuffix" ]; then
+		mkdir -p $dataDir/user_launch
+		sed -e "s|@MDNSD_BIN@|$commandBinDir/mdnsd|" \
+			$portDir/additional-files/mdnsd.launch.in \
+			> $dataDir/user_launch/mdnsd
+	fi
 }

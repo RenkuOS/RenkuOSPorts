@@ -1,0 +1,6 @@
+job x-vnd.mdnsresponder-mdnsd {
+	launch @MDNSD_BIN@ -debug
+	on network_available
+	no_safemode
+	legacy
+}
