@@ -1,0 +1,30 @@
+From bc65895e5aabad6c031ce57a95934098430e61e0 Mon Sep 17 00:00:00 2001
+From: DruSatori <dru@druware.com>
+Date: Fri, 11 Dec 2026 13:45:00 -0500
+Subject: [PATCH] Add missing text-input-v3 handler stubs
+
+wayland-protocols 1.49 has set_available_actions, show_input_panel and
+hide_input_panel in zwp_text_input_v3, which leaves HaikuTextInput
+abstract and breaks the build. Backport of upstream X547/wayland-server
+commit fb4e416508 (Gerasim Troeglazov).
+---
+ HaikuTextInput.h | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/HaikuTextInput.h b/HaikuTextInput.h
+index 073ffa2..c0c84fa 100644
+--- a/HaikuTextInput.h
++++ b/HaikuTextInput.h
+@@ -32,6 +32,9 @@ public:
+ 	void HandleSetContentType(uint32_t hint, uint32_t purpose) final;
+ 	void HandleSetCursorRectangle(int32_t x, int32_t y, int32_t width, int32_t height) final;
+ 	void HandleCommit() final;
++	void HandleSetAvailableActions(struct wl_array *available_actions) final {};
++	void HandleShowInputPanel() final {};
++	void HandleHideInputPanel() final {};
+ };
+ 
+ 
+-- 
+2.54.0 (Apple Git-157)
+
