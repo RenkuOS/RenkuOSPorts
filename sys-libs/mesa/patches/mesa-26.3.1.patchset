@@ -11058,3 +11058,141 @@ index 7c86d013..523ada1b 100644
 2.39.5
 
 
+From aa4d08b35288be568a92d922186083f6498ea68e Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Fri, 25 Dec 2026 00:46:05 +0100
+Subject: [PATCH 18/20] glapi: keep the current dispatch and context in Haiku's
+ TLS slots
+
+Haiku gives dlopen()ed libraries dynamic TLS only: every access to a
+__thread variable calls __tls_get_addr() and goes through the runtime
+loader, which checks the generations of the TLS blocks every time. An
+application drawing with glVertex*() spent a fifth of its time there.
+
+On Haiku the current dispatch and context live in two of the system's
+own TLS slots (tls_allocate(), tls_get()), a load off the thread
+pointer; a thread that never made a context current gets the no-op
+dispatch table, as with the __thread variable.
+
+Signed-off-by: atomozero <bernardi.andrea@gmail.com>
+---
+ src/mesa/glapi/glapi/glapi.h       | 26 +++++++++++++++++++++++
+ src/mesa/glapi/shared-glapi/core.c | 33 ++++++++++++++++++++++++++++++
+ 2 files changed, 59 insertions(+)
+
+diff --git a/src/mesa/glapi/glapi/glapi.h b/src/mesa/glapi/glapi/glapi.h
+index 14575cc3..009878e1 100644
+--- a/src/mesa/glapi/glapi/glapi.h
++++ b/src/mesa/glapi/glapi/glapi.h
+@@ -75,6 +75,32 @@ _GLAPI_EXPORT extern __THREAD_INITIAL_EXEC void * _mesa_glapi_tls_Context;
+ #if DETECT_OS_WINDOWS && !defined(MAPI_MODE_SHARED_GLAPI)
+ # define GET_DISPATCH() _mesa_glapi_get_dispatch()
+ # define GET_CURRENT_CONTEXT(C)  struct gl_context *C = (struct gl_context *) _mesa_glapi_get_context()
++#elif DETECT_OS_HAIKU
++/* Haiku gives dlopen()ed libraries dynamic TLS only: every access to a
++ * __thread variable calls __tls_get_addr() and the runtime loader, a fifth
++ * of the time of an application drawing with glVertex*(). The current
++ * dispatch and context are in two of Haiku's own TLS slots instead, a load
++ * off the thread pointer.
++ */
++#include <support/TLS.h>
++
++_GLAPI_EXPORT extern int32 _mesa_glapi_haiku_dispatch_slot;
++_GLAPI_EXPORT extern int32 _mesa_glapi_haiku_context_slot;
++
++_GLAPI_EXPORT struct _glapi_table *
++_mesa_glapi_get_dispatch(void);
++
++static inline struct _glapi_table *
++_mesa_glapi_haiku_get_dispatch(void)
++{
++   struct _glapi_table *dispatch =
++      (struct _glapi_table *)tls_get(_mesa_glapi_haiku_dispatch_slot);
++   /* a thread that never made a context current: the no-op table */
++   return dispatch != NULL ? dispatch : _mesa_glapi_get_dispatch();
++}
++
++# define GET_DISPATCH() _mesa_glapi_haiku_get_dispatch()
++# define GET_CURRENT_CONTEXT(C)  struct gl_context *C = (struct gl_context *) tls_get(_mesa_glapi_haiku_context_slot)
+ #else
+ # define GET_DISPATCH() _mesa_glapi_tls_Dispatch
+ # define GET_CURRENT_CONTEXT(C)  struct gl_context *C = (struct gl_context *) _mesa_glapi_tls_Context
+diff --git a/src/mesa/glapi/shared-glapi/core.c b/src/mesa/glapi/shared-glapi/core.c
+index 04a0caae..75fadbbf 100644
+--- a/src/mesa/glapi/shared-glapi/core.c
++++ b/src/mesa/glapi/shared-glapi/core.c
+@@ -152,6 +152,19 @@ __THREAD_INITIAL_EXEC struct _glapi_table *_mesa_glapi_tls_Dispatch
+    = (struct _glapi_table *)table_noop_array;
+ __THREAD_INITIAL_EXEC void *_mesa_glapi_tls_Context;
+ 
++#if DETECT_OS_HAIKU
++int32 _mesa_glapi_haiku_dispatch_slot;
++int32 _mesa_glapi_haiku_context_slot;
++
++/* before any GL call: when the library is loaded */
++static void __attribute__((constructor))
++_mesa_glapi_haiku_init_slots(void)
++{
++   _mesa_glapi_haiku_dispatch_slot = tls_allocate();
++   _mesa_glapi_haiku_context_slot = tls_allocate();
++}
++#endif
++
+ static int
+ stub_compare(const void *key, const void *elem)
+ {
+@@ -238,7 +251,11 @@ _glapi_new_nop_table(void)
+ void
+ _mesa_glapi_set_context(void *ptr)
+ {
++#if DETECT_OS_HAIKU
++   tls_set(_mesa_glapi_haiku_context_slot, ptr);
++#else
+    _mesa_glapi_tls_Context = ptr;
++#endif
+ }
+ 
+ /**
+@@ -249,7 +266,11 @@ _mesa_glapi_set_context(void *ptr)
+ void *
+ _mesa_glapi_get_context(void)
+ {
++#if DETECT_OS_HAIKU
++   return tls_get(_mesa_glapi_haiku_context_slot);
++#else
+    return _mesa_glapi_tls_Context;
++#endif
+ }
+ 
+ /**
+@@ -263,8 +284,13 @@ _mesa_glapi_set_dispatch(struct _glapi_table *tbl)
+    static once_flag flag = ONCE_FLAG_INIT;
+    call_once(&flag, entry_patch_public);
+ 
++#if DETECT_OS_HAIKU
++   tls_set(_mesa_glapi_haiku_dispatch_slot,
++           tbl ? tbl : (struct _glapi_table *)table_noop_array);
++#else
+    _mesa_glapi_tls_Dispatch =
+       tbl ? tbl : (struct _glapi_table *)table_noop_array;
++#endif
+ }
+ 
+ /**
+@@ -273,5 +299,12 @@ _mesa_glapi_set_dispatch(struct _glapi_table *tbl)
+ struct _glapi_table *
+ _mesa_glapi_get_dispatch(void)
+ {
++#if DETECT_OS_HAIKU
++   struct _glapi_table *dispatch =
++      (struct _glapi_table *)tls_get(_mesa_glapi_haiku_dispatch_slot);
++   return dispatch != NULL ? dispatch
++                           : (struct _glapi_table *)table_noop_array;
++#else
+    return _mesa_glapi_tls_Dispatch;
++#endif
+ }
+-- 
+2.39.5
+
+
