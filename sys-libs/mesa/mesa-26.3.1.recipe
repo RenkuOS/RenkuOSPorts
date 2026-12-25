@@ -53,7 +53,9 @@ PROVIDES_eglvnd="
 	"
 REQUIRES_eglvnd="
 	mesa$secondaryArchSuffix == $portVersion base
+	lib:libexpat$secondaryArchSuffix
 	lib:libLLVM$secondaryArchSuffix
+	lib:libz$secondaryArchSuffix
 	"
 
 SUMMARY_lavapipe="Vulkan software rasteriser driver"
@@ -64,7 +66,9 @@ PROVIDES_lavapipe="
 	mesa${secondaryArchSuffix}_lavapipe = $portVersion
 	"
 REQUIRES_lavapipe="
+	lib:libexpat$secondaryArchSuffix
 	lib:libLLVM$secondaryArchSuffix >= $llvmMajor
+	lib:libz$secondaryArchSuffix
 	"
 # We require libglvnd_devel for now for clairity since there is no
 # libglvnd.so and mesa 22.x provides our devel:libGL
