@@ -1,0 +1,72 @@
+SUMMARY="Full-screen game launcher for children, with libretro cores"
+DESCRIPTION="SalaGiochi (\"games room\" in Italian) turns a Haiku computer into \
+a little arcade: a row of consoles, a wall of game covers and a gamepad to \
+choose and play. It loads the libretro cores directly, without RetroArch and \
+without settings screens.
+
+Parents can limit the minutes a day and the volume, and hide games.
+
+The cores are separate packages, to install for the systems you want:
+- fceumm_libretro: NES
+- gambatte_libretro: Game Boy and Game Boy Color
+- gpsp_libretro: Game Boy Advance
+- picodrive_libretro: Mega Drive, 32X, Master System and Game Gear
+- pcsx_rearmed_libretro: PlayStation
+- mame2003_plus_libretro: arcade
+- vecx_libretro: Vectrex
+
+No games are included."
+HOMEPAGE="https://github.com/atomozero/SalaGiochi"
+COPYRIGHT="2026 Andrea Bernardi"
+LICENSE="MIT"
+REVISION="1"
+SOURCE_URI="$HOMEPAGE/archive/refs/tags/v$portVersion.tar.gz"
+CHECKSUM_SHA256="a85dadc83db37d92a129075c7dce3e96714b5e3ec5a818b3640d7d39860f7806"
+SOURCE_DIR="SalaGiochi-$portVersion"
+PATCHES="salagiochi-$portVersion.patchset"
+
+ARCHITECTURES="all !x86_gcc2"
+SECONDARY_ARCHITECTURES="x86"
+
+USER_SETTINGS_FILES="
+	settings/SalaGiochi directory
+	"
+
+PROVIDES="
+	salagiochi$secondaryArchSuffix = $portVersion
+	app:AddGames = $portVersion
+	app:SalaGiochi = $portVersion
+	"
+REQUIRES="
+	haiku$secondaryArchSuffix
+	"
+
+BUILD_REQUIRES="
+	haiku${secondaryArchSuffix}_devel
+	"
+BUILD_PREREQUIRES="
+	cmd:g++$secondaryArchSuffix
+	cmd:make
+	"
+
+BUILD()
+{
+	make $jobArgs
+}
+
+INSTALL()
+{
+	catalogsDir=$dataDir/locale/catalogs
+	mkdir -p $appsDir/SalaGiochi \
+		$catalogsDir/x-vnd.atomozero-SalaGiochi \
+		$catalogsDir/x-vnd.atomozero-SalaGiochi-Installer
+
+	cp objects/SalaGiochi objects/AddGames $appsDir/SalaGiochi
+	cp objects/catalogs/*.catalog \
+		$catalogsDir/x-vnd.atomozero-SalaGiochi
+	cp objects/catalogs-installer/*.catalog \
+		$catalogsDir/x-vnd.atomozero-SalaGiochi-Installer
+
+	addAppDeskbarSymlink $appsDir/SalaGiochi/SalaGiochi
+	addAppDeskbarSymlink $appsDir/SalaGiochi/AddGames "Add games"
+}
