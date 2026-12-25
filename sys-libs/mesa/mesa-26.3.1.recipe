@@ -146,6 +146,10 @@ BUILD()
 		galliumDrivers=llvmpipe,radeonsi
 		amdOptions="-Damdgpu-haiku=true -Damd-use-llvm=false"
 	fi
+	# OpenGL on the PowerVR Vulkan driver, with GALLIUM_DRIVER=zink.
+	if [ "$targetArchitecture" = riscv64 ]; then
+		galliumDrivers=llvmpipe,zink
+	fi
 
 	meson build \
 		-Degl=enabled -Dglvnd=enabled -Dglx=disabled -Dplatforms=haiku \

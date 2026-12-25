@@ -10382,3 +10382,122 @@ index d975be16..e7b39c94 100644
 2.39.5
 
 
+From de0c0dc6eaa80bcbf8395b15d2c372410cd102f0 Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Fri, 25 Dec 2026 00:45:21 +0100
+Subject: [PATCH 13/20] egl/haiku: build Zink into the Haiku EGL driver
+
+With zink among the gallium drivers, the Haiku EGL driver links it (and
+the driconf code it uses) next to the software rasterizers, so
+GALLIUM_DRIVER=zink runs OpenGL on a Vulkan driver through the same
+software winsys. inline_sw_helper.h used zink_create_screen() without
+including its header.
+
+Signed-off-by: atomozero <bernardi.andrea@gmail.com>
+---
+ src/egl/meson.build                                     | 4 ++++
+ src/gallium/auxiliary/target-helpers/inline_sw_helper.h | 4 ++++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/src/egl/meson.build b/src/egl/meson.build
+index d6e8f7b0..303da147 100644
+--- a/src/egl/meson.build
++++ b/src/egl/meson.build
+@@ -142,6 +142,10 @@ elif with_platform_haiku
+     deps_for_egl += [driver_radeonsi, idep_xmlconfig]
+     link_for_egl += [libgalliumvl]
+   endif
++  if with_gallium_zink
++    # OpenGL on Vulkan, picked with GALLIUM_DRIVER=zink (sw_screen_create)
++    deps_for_egl += [driver_zink, idep_xmlconfig]
++  endif
+ elif with_platform_windows
+   c_args_for_egl += [
+     '-DEGLAPI=', '-DPUBLIC='
+diff --git a/src/gallium/auxiliary/target-helpers/inline_sw_helper.h b/src/gallium/auxiliary/target-helpers/inline_sw_helper.h
+index ddb67b3a..19374592 100644
+--- a/src/gallium/auxiliary/target-helpers/inline_sw_helper.h
++++ b/src/gallium/auxiliary/target-helpers/inline_sw_helper.h
+@@ -29,6 +29,10 @@
+ #include "d3d12/d3d12_public.h"
+ #endif
+ 
++#ifdef GALLIUM_ZINK
++#include "zink/zink_public.h"
++#endif
++
+ static inline struct pipe_screen *
+ sw_screen_create_named(struct sw_winsys *winsys, const char *driver)
+ {
+-- 
+2.39.5
+
+
+From 1252f3f7073ac3dc80cd0629391cf7c6d6c01b81 Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Fri, 25 Dec 2026 00:45:54 +0100
+Subject: [PATCH 14/20] egl/haiku: present zink's frames by copy
+
+zink only presents through Vulkan swapchains; with the software winsys
+of Haiku its flush_frontbuffer() does nothing and a BGLView stayed
+blank. Present its frames as those of radeonsi: copied by the GPU into a
+linear texture with the frame, and from there into a bitmap of the view.
+
+Signed-off-by: atomozero <bernardi.andrea@gmail.com>
+---
+ src/egl/drivers/haiku/egl_haiku.cpp | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/src/egl/drivers/haiku/egl_haiku.cpp b/src/egl/drivers/haiku/egl_haiku.cpp
+index d28c6300..d208e87d 100644
+--- a/src/egl/drivers/haiku/egl_haiku.cpp
++++ b/src/egl/drivers/haiku/egl_haiku.cpp
+@@ -87,6 +87,9 @@ _EGL_DRIVER_STANDARD_TYPECASTS(haiku_egl)
+ struct haiku_egl_display {
+    int ref_count;
+    struct hgl_display *disp;
++   /* The driver has a flush_frontbuffer that shows nothing here (zink,
++    * which presents through Vulkan swapchains): present by copy. */
++   bool present_copy;
+ };
+ 
+ struct haiku_egl_config {
+@@ -111,7 +114,8 @@ struct haiku_egl_surface {
+    _EGLSurface base;
+    struct hgl_buffer *fb;
+    struct pipe_fence_handle *throttle_fence;
+-   /* Present by copy (screens without flush_frontbuffer, e.g. radeonsi):
++   /* Present by copy (screens without flush_frontbuffer, e.g. radeonsi,
++    * and zink):
+     * two BBitmaps the back buffer is read into, shown in turn. */
+    BBitmap *copyBitmaps[2];
+    unsigned copyNext;
+@@ -592,12 +596,14 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
+ 
+    _mesa_glthread_finish(st->ctx);
+ 
+-   /* Hardware drivers (radeonsi) have no flush_frontbuffer: copy.
++   /* Hardware drivers (radeonsi) have no flush_frontbuffer, and zink's
++    * shows nothing in a view: copy.
+     * RENKU_PRESENT_COPY=1 copies with software drivers too, to test the
+     * copy path without the GPU. RENKU_PRESENT_SYNC=1 reads the back
+     * buffer back synchronously instead of through the staging textures. */
+    static const bool forceCopy = os_get_option("RENKU_PRESENT_COPY") != NULL;
+-   const bool copy = backBuffer != NULL && (screen->flush_frontbuffer == NULL || forceCopy);
++   const bool copy = backBuffer != NULL &&
++                     (screen->flush_frontbuffer == NULL || hgl_dpy->present_copy || forceCopy);
+    const bool pipelined = copy && !haiku_present_sync() && buffer->winsysContext != NULL;
+    struct haiku_present_issue_args issue = { hgl_surf, st->pipe, backBuffer };
+ 
+@@ -748,6 +754,7 @@ haiku_initialize_impl(_EGLDisplay *disp, void *platformDisplay)
+       return _eglError(EGL_NOT_INITIALIZED, "eglInitialize");
+    }
+    hgl_dpy->disp = hgl_create_display(screen);
++   hgl_dpy->present_copy = strncmp(screen->get_name(screen), "zink", 4) == 0;
+ 
+    disp->ClientAPIs = 0;
+    if (_eglIsApiValid(EGL_OPENGL_API))
+-- 
+2.39.5
+
+
