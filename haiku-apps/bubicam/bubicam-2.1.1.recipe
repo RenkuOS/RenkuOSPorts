@@ -1,0 +1,66 @@
+SUMMARY="Webcam viewer, recorder and driver tester"
+DESCRIPTION="BubiCam shows, records and tests USB webcams.
+
+- Live preview with statistics, and the controls of the camera
+- AVI recording and MJPEG streaming
+- A suite of tests for webcam drivers
+- A trace of the UVC negotiation and of the USB packets
+- A filtered view of the system log
+- Deskbar and desktop replicants"
+HOMEPAGE="https://github.com/atomozero/BubiCam"
+COPYRIGHT="2024-2026 BubiCam Contributors"
+LICENSE="MIT"
+REVISION="1"
+SOURCE_URI="$HOMEPAGE/archive/refs/tags/v$portVersion.tar.gz"
+CHECKSUM_SHA256="a1c26b5c1df44077f8bcb39d7abb47a2c848ac3295212021e27cab3a57d2b5e2"
+SOURCE_DIR="BubiCam-$portVersion"
+PATCHES="bubicam-$portVersion.patchset"
+
+# The replicants are loaded into Tracker and Deskbar, which are gcc2 programs
+# on x86_gcc2.
+ARCHITECTURES="all !x86_gcc2"
+
+USER_SETTINGS_FILES="
+	settings/BubiCam directory
+	settings/BubiCam_settings
+	"
+
+PROVIDES="
+	bubicam = $portVersion
+	app:BubiCam = $portVersion
+	"
+REQUIRES="
+	haiku
+	lib:libjpeg
+	"
+
+BUILD_REQUIRES="
+	haiku_devel
+	devel:libjpeg
+	"
+BUILD_PREREQUIRES="
+	makefile_engine
+	cmd:g++
+	cmd:make
+	"
+
+# The makefile looks for libwebcam.so in this directory, whatever the
+# processor and the compiler.
+objectsDir=objects.x86_64-cc13-release
+
+BUILD()
+{
+	export BUILDHOME=$(finddir B_SYSTEM_DEVELOP_DIRECTORY)
+	make $jobArgs OBJ_DIR=$objectsDir
+	make OBJ_DIR=$objectsDir bindcatalogs
+}
+
+INSTALL()
+{
+	mkdir -p $appsDir/BubiCam
+
+	cp $objectsDir/BubiCam lib/libwebcam/$objectsDir/libwebcam.so \
+		$appsDir/BubiCam
+
+	addAppDeskbarSymlink $appsDir/BubiCam/BubiCam
+}
