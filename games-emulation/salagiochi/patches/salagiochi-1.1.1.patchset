@@ -1,0 +1,54 @@
+From 116c67753f82feb0bc8492e41398db1e4b32702a Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Fri, 25 Dec 2026 23:50:30 +0100
+Subject: [PATCH] Update the fingerprints of the catalogs
+
+They were made on ARM, where the hash of a string that is not ASCII used
+to be different. linkcatkeys refuses them with "Bad data".
+---
+ installer/locales/en.catkeys | 2 +-
+ installer/locales/it.catkeys | 2 +-
+ locales/en.catkeys           | 2 +-
+ locales/it.catkeys           | 2 +-
+ 4 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/installer/locales/en.catkeys b/installer/locales/en.catkeys
+index 98a3b45..93f351a 100644
+--- a/installer/locales/en.catkeys
++++ b/installer/locales/en.catkeys
+@@ -1,4 +1,4 @@
+-1	english	application/x-vnd.atomozero-SalaGiochi-Installer	2978008347
++1	english	application/x-vnd.atomozero-SalaGiochi-Installer	2038509339
+ %name%: it can't be moved to the Trash	Installer		%name%: it can't be moved to the Trash
+ %name%: moved to the Trash (%other% stays)	Installer		%name%: moved to the Trash (%other% stays)
+ Drop the games here: files, zip or 7z archives and folders. They are copied to the %folder% folder in your home, with the picture of the box when one can be found, and SalaGiochi shows them right away.	Installer		Drop the games here: files, zip or 7z archives and folders. They are copied to the %folder% folder in your home, with the picture of the box when one can be found, and SalaGiochi shows them right away.
+diff --git a/installer/locales/it.catkeys b/installer/locales/it.catkeys
+index 264b77f..c6a89a8 100644
+--- a/installer/locales/it.catkeys
++++ b/installer/locales/it.catkeys
+@@ -1,4 +1,4 @@
+-1	italian	application/x-vnd.atomozero-SalaGiochi-Installer	2978008347
++1	italian	application/x-vnd.atomozero-SalaGiochi-Installer	2038509339
+ %name%: it can't be moved to the Trash	Installer		%name%: non si può spostare nel Cestino
+ %name%: moved to the Trash (%other% stays)	Installer		%name%: spostato nel Cestino (resta %other%)
+ Drop the games here: files, zip or 7z archives and folders. They are copied to the %folder% folder in your home, with the picture of the box when one can be found, and SalaGiochi shows them right away.	Installer		Trascina qui i giochi: file, archivi zip o 7z e cartelle. Vengono copiati nella cartella %folder% della tua home, con la foto della scatola quando si trova, e SalaGiochi li mostra subito.
+diff --git a/locales/en.catkeys b/locales/en.catkeys
+index 7d3d076..8d4c313 100644
+--- a/locales/en.catkeys
++++ b/locales/en.catkeys
+@@ -1,4 +1,4 @@
+-1	english	application/x-vnd.atomozero-SalaGiochi	3315282068
++1	english	application/x-vnd.atomozero-SalaGiochi	385979028
+ Parents	Style		Parents
+ shown	Screens		shown
+ Today it doesn't want to wake up. Choose another one!	Screens		Today it doesn't want to wake up. Choose another one!
+diff --git a/locales/it.catkeys b/locales/it.catkeys
+index 4bb991b..e816532 100644
+--- a/locales/it.catkeys
++++ b/locales/it.catkeys
+@@ -1,4 +1,4 @@
+-1	italian	application/x-vnd.atomozero-SalaGiochi	3315282068
++1	italian	application/x-vnd.atomozero-SalaGiochi	385979028
+ Parents	Style		Genitori
+ shown	Screens		visibile
+ Today it doesn't want to wake up. Choose another one!	Screens		Oggi non vuole svegliarsi. Scegline un altro!
