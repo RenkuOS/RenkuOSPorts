@@ -11196,3 +11196,623 @@ index 04a0caae..75fadbbf 100644
 2.39.5
 
 
+From e48520e3d45d24d239e3efddf21ae35eec34d896 Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Fri, 25 Dec 2026 00:46:25 +0100
+Subject: [PATCH 19/20] pvr: VK_EXT_external_memory_host on Haiku
+
+A new winsys operation imports application memory; the Haiku winsys
+hands the area holding it to the powervr_jh7110 kernel driver
+(POWERVR_IMPORT_AREA), which clones the area, so the pages stay with
+the GPU whatever the application does with its area, and keeps the CPU
+caches in step around every job as for its own buffers. The area has to
+keep its pages in place (B_FULL_LOCK, B_CONTIGUOUS).
+
+Host allocations are importable for buffers and images, into any memory
+type the CPU can map, at page alignment.
+
+Signed-off-by: atomozero <bernardi.andrea@gmail.com>
+---
+ src/imagination/vulkan/pvr_device.c           | 44 +++++++++++++-
+ src/imagination/vulkan/pvr_formats.c          | 24 ++++++++
+ src/imagination/vulkan/pvr_physical_device.c  |  2 +
+ .../vulkan/winsys/haiku/pvr_haiku.c           |  1 +
+ .../vulkan/winsys/haiku/pvr_haiku.h           |  7 +++
+ .../vulkan/winsys/haiku/pvr_haiku_bo.c        | 57 ++++++++++++++++++-
+ src/imagination/vulkan/winsys/pvr_winsys.h    |  5 ++
+ 7 files changed, 136 insertions(+), 4 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_device.c b/src/imagination/vulkan/pvr_device.c
+index 8c7a5b7a..c535eab6 100644
+--- a/src/imagination/vulkan/pvr_device.c
++++ b/src/imagination/vulkan/pvr_device.c
+@@ -192,6 +192,7 @@ VkResult pvr_AllocateMemory(VkDevice _device,
+                             VkDeviceMemory *pMem)
+ {
+    const VkImportMemoryFdInfoKHR *fd_info = NULL;
++   const VkImportMemoryHostPointerInfoEXT *host_ptr_info = NULL;
+    VK_FROM_HANDLE(pvr_device, device, _device);
+    enum pvr_winsys_bo_type type = PVR_WINSYS_BO_TYPE_GPU;
+    struct pvr_device_memory *mem;
+@@ -227,6 +228,9 @@ VkResult pvr_AllocateMemory(VkDevice _device,
+       case VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR:
+          fd_info = ext;
+          break;
++      case VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT:
++         host_ptr_info = (void *)ext;
++         break;
+       case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO:
+          break;
+       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
+@@ -243,7 +247,19 @@ VkResult pvr_AllocateMemory(VkDevice _device,
+       }
+    }
+ 
+-   if (fd_info && fd_info->handleType) {
++   if (host_ptr_info && host_ptr_info->handleType) {
++      if (!device->ws->ops->buffer_create_from_host_ptr) {
++         result = vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++         goto err_vk_device_memory_destroy;
++      }
++      result = device->ws->ops->buffer_create_from_host_ptr(
++         device->ws,
++         host_ptr_info->pHostPointer,
++         aligned_alloc_size,
++         &mem->bo);
++      if (result != VK_SUCCESS)
++         goto err_vk_device_memory_destroy;
++   } else if (fd_info && fd_info->handleType) {
+       assert(
+          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
+@@ -343,6 +359,32 @@ err_vk_device_memory_destroy:
+    return result;
+ }
+ 
++VkResult pvr_GetMemoryHostPointerPropertiesEXT(
++   VkDevice _device,
++   VkExternalMemoryHandleTypeFlagBits handleType,
++   const void *pHostPointer,
++   VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
++{
++   VK_FROM_HANDLE(pvr_device, device, _device);
++   const struct pvr_physical_device *pdevice = device->pdevice;
++
++   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
++       !device->ws->ops->buffer_create_from_host_ptr) {
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   }
++
++   /* any memory type the CPU can map */
++   uint32_t bits = 0;
++   for (uint32_t i = 0; i < pdevice->memory.memoryTypeCount; i++) {
++      if (pdevice->memory.memoryTypes[i].propertyFlags &
++          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
++         bits |= BITFIELD_BIT(i);
++      }
++   }
++   pMemoryHostPointerProperties->memoryTypeBits = bits;
++   return VK_SUCCESS;
++}
++
+ VkResult pvr_GetMemoryFdKHR(VkDevice _device,
+                             const VkMemoryGetFdInfoKHR *pGetFdInfo,
+                             int *pFd)
+diff --git a/src/imagination/vulkan/pvr_formats.c b/src/imagination/vulkan/pvr_formats.c
+index 770e5739..a3fed3d9 100644
+--- a/src/imagination/vulkan/pvr_formats.c
++++ b/src/imagination/vulkan/pvr_formats.c
+@@ -45,6 +45,7 @@
+ #include "util/format/format_utils.h"
+ #include "util/format/u_formats.h"
+ #include "util/half_float.h"
++#include "util/detect_os.h"
+ #include "util/log.h"
+ #include "util/macros.h"
+ #include "util/u_math.h"
+@@ -872,6 +873,19 @@ VkResult pvr_GetPhysicalDeviceImageFormatProperties2(
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+          break;
++#if DETECT_OS_HAIKU
++      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
++         if (!external_props)
++            break;
++         external_props->externalMemoryProperties =
++            (VkExternalMemoryProperties){
++               .externalMemoryFeatures =
++                  VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
++               .compatibleHandleTypes =
++                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++            };
++         break;
++#endif
+       default:
+          return vk_error(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED);
+       }
+@@ -936,6 +950,16 @@ void pvr_GetPhysicalDeviceExternalBufferProperties(
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+       /* clang-format on */
+       return;
++#if DETECT_OS_HAIKU
++   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
++      pExternalBufferProperties->externalMemoryProperties =
++         (VkExternalMemoryProperties){
++            .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
++            .compatibleHandleTypes =
++               VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++         };
++      return;
++#endif
+    default:
+       break;
+    }
+diff --git a/src/imagination/vulkan/pvr_physical_device.c b/src/imagination/vulkan/pvr_physical_device.c
+index 284392a9..9455ddaf 100644
+--- a/src/imagination/vulkan/pvr_physical_device.c
++++ b/src/imagination/vulkan/pvr_physical_device.c
+@@ -218,6 +218,7 @@ static void pvr_physical_device_get_supported_extensions(
+       .EXT_extended_dynamic_state2 = true,
+       .EXT_extended_dynamic_state3 = true,
+       .EXT_external_memory_dma_buf = !DETECT_OS_HAIKU,
++      .EXT_external_memory_host = DETECT_OS_HAIKU,
+       .EXT_host_query_reset = true,
+       .EXT_image_2d_view_of_3d = true,
+       .EXT_image_sliced_view_of_3d = true,
+@@ -772,6 +773,7 @@ static bool pvr_physical_device_get_properties(
+ 
+       .viewportSubPixelBits = 0U,
+       .minMemoryMapAlignment = pdevice->ws->page_size,
++      .minImportedHostPointerAlignment = pdevice->ws->page_size,
+       .minTexelBufferOffsetAlignment = PVR_TEXEL_BUFFER_OFFSET_ALIGNMENT,
+       .minUniformBufferOffsetAlignment = PVR_UNIFORM_BUFFER_OFFSET_ALIGNMENT,
+       .minStorageBufferOffsetAlignment = PVR_STORAGE_BUFFER_OFFSET_ALIGNMENT,
+diff --git a/src/imagination/vulkan/winsys/haiku/pvr_haiku.c b/src/imagination/vulkan/winsys/haiku/pvr_haiku.c
+index f339d848..910796cb 100644
+--- a/src/imagination/vulkan/winsys/haiku/pvr_haiku.c
++++ b/src/imagination/vulkan/winsys/haiku/pvr_haiku.c
+@@ -353,6 +353,7 @@ static const struct pvr_winsys_ops haiku_winsys_ops = {
+    .get_heaps_info = pvr_haiku_winsys_get_heaps_info,
+    .buffer_create = pvr_haiku_winsys_buffer_create,
+    .buffer_create_from_fd = pvr_haiku_winsys_buffer_create_from_fd,
++   .buffer_create_from_host_ptr = pvr_haiku_winsys_buffer_create_from_host_ptr,
+    .buffer_destroy = pvr_haiku_winsys_buffer_destroy,
+    .buffer_get_fd = pvr_haiku_winsys_buffer_get_fd,
+    .buffer_map = pvr_haiku_winsys_buffer_map,
+diff --git a/src/imagination/vulkan/winsys/haiku/pvr_haiku.h b/src/imagination/vulkan/winsys/haiku/pvr_haiku.h
+index ca5c1b16..af9b14b8 100644
+--- a/src/imagination/vulkan/winsys/haiku/pvr_haiku.h
++++ b/src/imagination/vulkan/winsys/haiku/pvr_haiku.h
+@@ -50,6 +50,8 @@ struct pvr_haiku_winsys_bo {
+     * winsys does: a buffer destroyed while mapped goes with its last
+     * mapping */
+    uint32_t ref_count;
++   /* imported application memory: always kept in step with the GPU */
++   bool host_pointer;
+ };
+ 
+ struct pvr_haiku_winsys_vma {
+@@ -92,6 +94,11 @@ VkResult pvr_haiku_winsys_buffer_create_from_fd(
+    struct pvr_winsys *ws,
+    int fd,
+    struct pvr_winsys_bo **const bo_out);
++VkResult pvr_haiku_winsys_buffer_create_from_host_ptr(
++   struct pvr_winsys *ws,
++   void *pointer,
++   uint64_t size,
++   struct pvr_winsys_bo **const bo_out);
+ void pvr_haiku_winsys_buffer_destroy(struct pvr_winsys_bo *bo);
+ VkResult pvr_haiku_winsys_buffer_get_fd(struct pvr_winsys_bo *bo,
+                                         int *const fd_out);
+diff --git a/src/imagination/vulkan/winsys/haiku/pvr_haiku_bo.c b/src/imagination/vulkan/winsys/haiku/pvr_haiku_bo.c
+index e13a83ef..b94b010c 100644
+--- a/src/imagination/vulkan/winsys/haiku/pvr_haiku_bo.c
++++ b/src/imagination/vulkan/winsys/haiku/pvr_haiku_bo.c
+@@ -78,6 +78,53 @@ VkResult pvr_haiku_winsys_buffer_create_from_fd(
+    return vk_error(NULL, VK_ERROR_FEATURE_NOT_PRESENT);
+ }
+ 
++/* Application memory: the kernel driver takes the pages of the area holding
++ * it, which have to stay in place (B_FULL_LOCK, B_CONTIGUOUS), and keeps
++ * them in step with the GPU around every job as long as the GPU maps them.
++ */
++VkResult pvr_haiku_winsys_buffer_create_from_host_ptr(
++   struct pvr_winsys *ws,
++   void *pointer,
++   uint64_t size,
++   struct pvr_winsys_bo **const bo_out)
++{
++   struct pvr_haiku_winsys_bo *bo;
++   struct powervr_import_area request;
++   area_info info;
++   VkResult result;
++
++   area_id area = area_for(pointer);
++   if (area < 0 || get_area_info(area, &info) != B_OK)
++      return vk_error(NULL, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++   bo = vk_zalloc(ws->alloc, sizeof(*bo), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!bo)
++      return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   memset(&request, 0, sizeof(request));
++   request.area = area;
++   request.offset = (uint8_t *)pointer - (uint8_t *)info.address;
++   request.size = size;
++   result = pvr_haiku_ioctl(ws->render_fd, POWERVR_IMPORT_AREA, &request,
++                            sizeof(request), VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   if (result != VK_SUCCESS) {
++      vk_free(ws->alloc, bo);
++      return result;
++   }
++
++   bo->base.ws = ws;
++   bo->base.size = request.size;
++   bo->base.map = NULL;
++   bo->base.is_imported = true;
++   bo->handle = request.handle;
++   bo->address = pointer;
++   bo->ref_count = 1;
++   bo->host_pointer = true;
++
++   *bo_out = &bo->base;
++   return VK_SUCCESS;
++}
++
+ static void pvr_haiku_buffer_acquire(struct pvr_haiku_winsys_bo *bo)
+ {
+    p_atomic_inc(&bo->ref_count);
+@@ -130,9 +177,11 @@ VkResult pvr_haiku_winsys_buffer_map(struct pvr_winsys_bo *bo, void *addr)
+    if (addr != NULL && addr != haiku_bo->address)
+       return vk_error(NULL, VK_ERROR_MEMORY_MAP_FAILED);
+ 
+-   result = pvr_haiku_buffer_cpu_access(haiku_bo, true);
+-   if (result != VK_SUCCESS)
+-      return result;
++   if (!haiku_bo->host_pointer) {
++      result = pvr_haiku_buffer_cpu_access(haiku_bo, true);
++      if (result != VK_SUCCESS)
++         return result;
++   }
+ 
+    bo->map = haiku_bo->address;
+    return VK_SUCCESS;
+@@ -142,6 +191,8 @@ VkResult pvr_haiku_winsys_buffer_unmap(struct pvr_winsys_bo *bo, bool reserve)
+ {
+    assert(bo->map);
+    bo->map = NULL;
++   if (to_pvr_haiku_winsys_bo(bo)->host_pointer)
++      return VK_SUCCESS;
+    return pvr_haiku_buffer_cpu_access(to_pvr_haiku_winsys_bo(bo), false);
+ }
+ 
+diff --git a/src/imagination/vulkan/winsys/pvr_winsys.h b/src/imagination/vulkan/winsys/pvr_winsys.h
+index ea916412..245dca5b 100644
+--- a/src/imagination/vulkan/winsys/pvr_winsys.h
++++ b/src/imagination/vulkan/winsys/pvr_winsys.h
+@@ -380,6 +380,11 @@ struct pvr_winsys_ops {
+    VkResult (*buffer_create_from_fd)(struct pvr_winsys *ws,
+                                      int fd,
+                                      struct pvr_winsys_bo **const bo_out);
++   /* VK_EXT_external_memory_host; NULL where the winsys has no import */
++   VkResult (*buffer_create_from_host_ptr)(struct pvr_winsys *ws,
++                                           void *pointer,
++                                           uint64_t size,
++                                           struct pvr_winsys_bo **const bo_out);
+    void (*buffer_destroy)(struct pvr_winsys_bo *bo);
+ 
+    VkResult (*buffer_get_fd)(struct pvr_winsys_bo *bo, int *const fd_out);
+-- 
+2.39.5
+
+
+From 23ad256eedd126003803c50115ce344edbbf9788 Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Fri, 25 Dec 2026 00:46:40 +0100
+Subject: [PATCH 20/20] egl/haiku: render zink's frames straight into the
+ view's bitmaps
+
+Presenting zink's frames by copy costs a copy on the GPU and one on the
+CPU for every frame.
+
+hgl gets an optional hook for its color buffers. With zink, the EGL
+driver makes them linear textures in areas of the application
+(resource_from_user_memory, VK_EXT_external_memory_host), wired and
+cloneable, and bitmaps on the same areas: after a swap the view shows
+the bitmap the GPU just rendered into, and nothing is copied. Frames
+the framebuffer no longer uses, after a resize, go once the view shows
+another one and nothing else holds their texture.
+
+A Vulkan driver without the extension, or RENKU_PRESENT_COPY=1, leaves
+the frames to the copy.
+
+Signed-off-by: atomozero <bernardi.andrea@gmail.com>
+---
+ src/egl/drivers/haiku/egl_haiku.cpp     | 171 +++++++++++++++++++++++-
+ src/gallium/frontends/hgl/hgl.c         |  12 +-
+ src/gallium/frontends/hgl/hgl_context.h |   6 +
+ 3 files changed, 184 insertions(+), 5 deletions(-)
+
+diff --git a/src/egl/drivers/haiku/egl_haiku.cpp b/src/egl/drivers/haiku/egl_haiku.cpp
+index d208e87d..974c74c4 100644
+--- a/src/egl/drivers/haiku/egl_haiku.cpp
++++ b/src/egl/drivers/haiku/egl_haiku.cpp
+@@ -101,6 +101,14 @@ struct haiku_egl_context {
+    struct hgl_context *ctx;
+ };
+ 
++#define HAIKU_SHARED_FRAMES 4
++
++struct haiku_shared_frame {
++   struct pipe_resource *texture; /* a reference */
++   area_id area;
++   BBitmap *bitmap;
++};
++
+ /* RENKU_PRESENT_STATS=1: every 120 presents, print on stderr where the
+  * present-by-copy time goes (map = readback incl. GPU wait, copy = rows
+  * into the BBitmap, set = SetBitmap) and the present rate. */
+@@ -129,6 +137,10 @@ struct haiku_egl_surface {
+    bool stagingPendingShown; /* that frame was shown at once already */
+    int stagingIssued;  /* staging copied into this swap, or -1 */
+    uint64_t lastSwap;
++   /* Present without a copy (zink): color buffers in areas of this team,
++    * shown by the view as bitmaps of the same areas. */
++   struct haiku_shared_frame frames[HAIKU_SHARED_FRAMES];
++   BBitmap *shown; /* the one of them the view shows, or NULL */
+ };
+ 
+ static bool
+@@ -244,6 +256,7 @@ haiku_present_rows(struct haiku_egl_surface *hgl_surf, BBitmap *bitmap, BBitmap
+    /* The view now shows `bitmap` and gives back what it showed before
+     * (ours, or the NULL set at surface creation). */
+    hook->SetBitmap(bitmap);
++   hgl_surf->shown = NULL;
+    delete stale;
+    if (stats) {
+       uint64_t t2 = os_time_get_nano();
+@@ -445,6 +458,144 @@ haiku_present_pipelined(struct haiku_egl_surface *hgl_surf, struct pipe_context
+    hgl_surf->stagingPendingShown = atOnce;
+ }
+ 
++// #pragma mark Shared frames
++
++/*!	Frees the shared frames the framebuffer (all of them without one) no
++	longer uses, but the one the view shows. The GPU may still hold a frame
++	when its texture goes: the kernel driver keeps a clone of the area. The
++	CPU may not: a texture something else still references (a deferred
++	destroy, a surface) keeps its area until a later call, unless the
++	surface goes (force).
++*/
++static void
++haiku_release_frames(struct haiku_egl_surface *hgl_surf,
++   struct hgl_buffer *buffer, bool force = false)
++{
++   for (int i = 0; i < HAIKU_SHARED_FRAMES; i++) {
++      struct haiku_shared_frame *frame = &hgl_surf->frames[i];
++      if (frame->texture == NULL || frame->bitmap == hgl_surf->shown)
++         continue;
++      bool used = false;
++      for (int j = 0; buffer != NULL && j < ST_ATTACHMENT_COUNT; j++)
++         used |= buffer->textures[j] == frame->texture;
++      if (used || (!force
++            && p_atomic_read(&frame->texture->reference.count) > 1)) {
++         continue;
++      }
++      delete frame->bitmap;
++      pipe_resource_reference(&frame->texture, NULL);
++      delete_area(frame->area);
++      *frame = (struct haiku_shared_frame){ NULL, -1, NULL };
++   }
++}
++
++static struct haiku_shared_frame *
++haiku_find_frame(struct haiku_egl_surface *hgl_surf,
++   struct pipe_resource *texture)
++{
++   for (int i = 0; texture != NULL && i < HAIKU_SHARED_FRAMES; i++) {
++      if (hgl_surf->frames[i].texture == texture)
++         return &hgl_surf->frames[i];
++   }
++   return NULL;
++}
++
++/*!	A color buffer the GPU renders into and the view shows as it is: a
++	linear texture in an area of this team, imported into the GPU
++	(VK_EXT_external_memory_host), and a bitmap on the same area. NULL
++	leaves the buffer to resource_create() and the frames to the copy.
++*/
++static struct pipe_resource *
++haiku_create_color(struct hgl_buffer *buffer,
++   const struct pipe_resource *templat)
++{
++   struct haiku_egl_surface *hgl_surf
++      = (struct haiku_egl_surface *)buffer->create_color_cookie;
++   struct pipe_screen *screen = buffer->screen;
++   if (screen->resource_from_user_memory == NULL
++      || util_format_get_blocksize(templat->format) != 4
++      || templat->target != PIPE_TEXTURE_2D) {
++      return NULL;
++   }
++
++   haiku_release_frames(hgl_surf, buffer);
++   struct haiku_shared_frame *frame = NULL;
++   for (int i = 0; frame == NULL && i < HAIKU_SHARED_FRAMES; i++) {
++      if (hgl_surf->frames[i].texture == NULL)
++         frame = &hgl_surf->frames[i];
++   }
++   if (frame == NULL)
++      return NULL;
++
++   struct pipe_resource linear = *templat;
++   linear.bind = (templat->bind & ~PIPE_BIND_DISPLAY_TARGET)
++      | PIPE_BIND_LINEAR;
++   const uint32_t width = templat->width0;
++   const uint32_t height = templat->height0;
++
++   // the rows the driver gives a linear image of this size
++   uint64_t stride = 0;
++   struct pipe_resource *probe = screen->resource_create(screen, &linear);
++   if (probe == NULL)
++      return NULL;
++   bool known = screen->resource_get_param(screen, NULL, probe, 0, 0, 0,
++      PIPE_RESOURCE_PARAM_STRIDE, 0, &stride);
++   pipe_resource_reference(&probe, NULL);
++   if (!known || stride < width * 4)
++      return NULL;
++
++   // wired: the GPU takes its pages; cloneable: the app_server shows them
++   const size_t size = (stride * height + B_PAGE_SIZE - 1)
++      & ~(size_t)(B_PAGE_SIZE - 1);
++   void *address;
++   area_id area = create_area("GL frame", &address, B_ANY_ADDRESS, size,
++      B_FULL_LOCK, B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA);
++   if (area < 0)
++      return NULL;
++
++   struct pipe_resource *texture
++      = screen->resource_from_user_memory(screen, &linear, address);
++   uint64_t textureStride = 0;
++   if (texture == NULL
++      || !screen->resource_get_param(screen, NULL, texture, 0, 0, 0,
++         PIPE_RESOURCE_PARAM_STRIDE, 0, &textureStride)
++      || textureStride != stride) {
++      pipe_resource_reference(&texture, NULL);
++      delete_area(area);
++      return NULL;
++   }
++
++   BBitmap *bitmap = new(std::nothrow) BBitmap(area, 0,
++      BRect(0, 0, width - 1, height - 1), 0, B_RGB32, stride);
++   if (bitmap == NULL || bitmap->InitCheck() != B_OK) {
++      delete bitmap;
++      pipe_resource_reference(&texture, NULL);
++      delete_area(area);
++      return NULL;
++   }
++
++   frame->area = area;
++   frame->bitmap = bitmap;
++   pipe_resource_reference(&frame->texture, texture);
++   return texture;
++}
++
++/*!	Shows a frame where the GPU rendered it. fence is that of the frame. */
++static void
++haiku_present_shared(struct haiku_egl_surface *hgl_surf, struct pipe_screen *screen,
++   struct haiku_shared_frame *frame, struct pipe_fence_handle *fence)
++{
++   BitmapHook *hook = (BitmapHook *)hgl_surf->fb->winsysContext;
++   if (hook == NULL)
++      return;
++   if (fence != NULL)
++      screen->fence_finish(screen, NULL, fence, OS_TIMEOUT_INFINITE);
++   hook->SetBitmap(frame->bitmap);
++   hgl_surf->shown = frame->bitmap;
++   // a frame still waiting to be copied is older than this one
++   haiku_staging_free(hgl_surf, screen);
++}
++
+ // #pragma mark EGLSurface
+ 
+ // Called via eglCreateWindowSurface(), drv->CreateWindowSurface().
+@@ -482,6 +633,13 @@ haiku_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
+    // Unset and delete previously set bitmap if any.
+    delete ((BitmapHook *)native_window)->SetBitmap(NULL);
+ 
++   for (int i = 0; i < HAIKU_SHARED_FRAMES; i++)
++      wgl_surf->frames[i].area = -1;
++   if (hgl_dpy->present_copy && os_get_option("RENKU_PRESENT_COPY") == NULL) {
++      wgl_surf->fb->create_color = haiku_create_color;
++      wgl_surf->fb->create_color_cookie = wgl_surf;
++   }
++
+    return &wgl_surf->base;
+ }
+ 
+@@ -547,6 +705,8 @@ haiku_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
+          bitmapHook->SetBitmap(NULL);
+       delete hgl_surf->copyBitmaps[0];
+       delete hgl_surf->copyBitmaps[1];
++      hgl_surf->shown = NULL;
++      haiku_release_frames(hgl_surf, NULL, true);
+ 
+       hgl_destroy_st_framebuffer(hgl_surf->fb);
+       free(surf);
+@@ -599,10 +759,12 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
+    /* Hardware drivers (radeonsi) have no flush_frontbuffer, and zink's
+     * shows nothing in a view: copy.
+     * RENKU_PRESENT_COPY=1 copies with software drivers too, to test the
+-    * copy path without the GPU. RENKU_PRESENT_SYNC=1 reads the back
++    * copy path without the GPU, and with zink instead of showing its
++    * frames without a copy. RENKU_PRESENT_SYNC=1 reads the back
+     * buffer back synchronously instead of through the staging textures. */
+    static const bool forceCopy = os_get_option("RENKU_PRESENT_COPY") != NULL;
+-   const bool copy = backBuffer != NULL &&
++   struct haiku_shared_frame *frame = haiku_find_frame(hgl_surf, backBuffer);
++   const bool copy = backBuffer != NULL && frame == NULL &&
+                      (screen->flush_frontbuffer == NULL || hgl_dpy->present_copy || forceCopy);
+    const bool pipelined = copy && !haiku_present_sync() && buffer->winsysContext != NULL;
+    struct haiku_present_issue_args issue = { hgl_surf, st->pipe, backBuffer };
+@@ -619,13 +781,16 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
+ 
+    // flush back buffer and swap buffers if double buffering is used
+    if (backBuffer != NULL) {
+-      if (pipelined)
++      if (frame != NULL)
++         haiku_present_shared(hgl_surf, screen, frame, new_fence);
++      else if (pipelined)
+          haiku_present_pipelined(hgl_surf, st->pipe, new_fence);
+       else if (copy)
+          haiku_present_by_copy(hgl_surf, st->pipe, backBuffer);
+       else
+          screen->flush_frontbuffer(screen, st->pipe, backBuffer, 0, 0,
+                                    buffer->winsysContext, 1, NULL);
++      haiku_release_frames(hgl_surf, buffer);
+       std::swap(frontBuffer, backBuffer);
+       p_atomic_inc(&buffer->base.stamp);
+    }
+diff --git a/src/gallium/frontends/hgl/hgl.c b/src/gallium/frontends/hgl/hgl.c
+index 9aa2836d..f34a892c 100644
+--- a/src/gallium/frontends/hgl/hgl.c
++++ b/src/gallium/frontends/hgl/hgl.c
+@@ -132,8 +132,16 @@ hgl_st_framebuffer_validate_textures(struct pipe_frontend_drawable *drawable,
+ 				templat.format = format;
+ 				templat.bind = bind;
+ 				TRACE("resource_create(%d, %d, %d)\n", i, format, bind);
+-				buffer->textures[i] = buffer->screen->resource_create(buffer->screen,
+-					&templat);
++				buffer->textures[i] = NULL;
++				if (buffer->create_color != NULL
++					&& bind != PIPE_BIND_DEPTH_STENCIL) {
++					buffer->textures[i] = buffer->create_color(buffer,
++						&templat);
++				}
++				if (buffer->textures[i] == NULL) {
++					buffer->textures[i] = buffer->screen->resource_create(
++						buffer->screen, &templat);
++				}
+ 				if (!buffer->textures[i])
+ 					return false;
+ 			}
+diff --git a/src/gallium/frontends/hgl/hgl_context.h b/src/gallium/frontends/hgl/hgl_context.h
+index f8ae650e..35d212a5 100644
+--- a/src/gallium/frontends/hgl/hgl_context.h
++++ b/src/gallium/frontends/hgl/hgl_context.h
+@@ -57,6 +57,12 @@ struct hgl_buffer
+ 
+ 	enum pipe_texture_target target;
+ 	struct pipe_resource* textures[ST_ATTACHMENT_COUNT];
++
++	// optional: makes the color buffers, as memory the window can show
++	// without a copy; NULL from it falls back to resource_create()
++	struct pipe_resource* (*create_color)(struct hgl_buffer* buffer,
++		const struct pipe_resource* templat);
++	void* create_color_cookie;
+ };
+ 
+ 
+-- 
+2.39.5
+
+
