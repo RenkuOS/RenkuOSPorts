@@ -152,7 +152,8 @@ INSTALL()
 	# Configure Mesa EGL Vendor Renderer
 	cp "$portDir/additional-files/50_mesa.json" "$addOnsDir/opengl/egl_vendor.d/"
 	# Configure vulkan lavapipe render (Fix path)
-	sed -i "s/\/packages\/mesa-.*\/.self\/lib\/libvulkan_lvp.so/.\/libvulkan_lvp.so/" $addOnsDir/vulkan/icd.d/lvp_icd.x86_64.json
+	# (named after the CPU: lvp_icd.x86_64.json, lvp_icd.aarch64.json)
+	sed -i "s/\/packages\/mesa-.*\/.self\/lib\/libvulkan_lvp.so/.\/libvulkan_lvp.so/" $addOnsDir/vulkan/icd.d/lvp_icd.*.json
 
 	# Set some nice version info
 	appVersion=${portVersion//\./ }
@@ -176,7 +177,7 @@ INSTALL()
 	# lavapipe renderer package
 	packageEntries lavapipe \
 		"$addOnsDir/vulkan/icd.d/libvulkan_lvp.so" \
-		"$addOnsDir/vulkan/icd.d/lvp_icd.x86_64.json"
+		"$addOnsDir"/vulkan/icd.d/lvp_icd.*.json
 
 	# Remove empty directories from mesa package
 	rmdir "$addOnsDir/vulkan/icd.d"
