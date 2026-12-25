@@ -1,0 +1,63 @@
+SUMMARY="Network scanner that shows every device on the local network"
+DESCRIPTION="LANterna scans the local network, probes the TCP services of each \
+device and shows what it finds out about it: vendor, host name, and what it \
+tells through mDNS, NetBIOS, SNMP and UPnP.
+
+The devices are kept as files with attributes. A periodic scan keeps the \
+inventory up to date and notifies when a device appears or goes away.
+
+The full list of vendors can be downloaded from the IEEE and put at \
+~/config/settings/LANterna/oui.txt; a short one is included."
+HOMEPAGE="https://github.com/atomozero/LANterna"
+COPYRIGHT="2026 atomozero"
+LICENSE="MIT"
+REVISION="1"
+srcVersion="${portVersion/\~/}"
+SOURCE_URI="$HOMEPAGE/archive/refs/tags/v$srcVersion.tar.gz"
+CHECKSUM_SHA256="ec3917091a431ca0abd203621584c32bf95bd12277bad24bbf2be8823b3be882"
+SOURCE_DIR="LANterna-$srcVersion"
+
+ARCHITECTURES="all !x86_gcc2"
+SECONDARY_ARCHITECTURES="x86"
+
+USER_SETTINGS_FILES="
+	settings/LANterna directory
+	"
+
+PROVIDES="
+	lanterna$secondaryArchSuffix = $portVersion
+	app:LANterna = $portVersion
+	"
+REQUIRES="
+	haiku$secondaryArchSuffix
+	lib:libcrypto$secondaryArchSuffix
+	lib:libssl$secondaryArchSuffix
+	"
+
+BUILD_REQUIRES="
+	haiku${secondaryArchSuffix}_devel
+	devel:libcrypto$secondaryArchSuffix >= 3
+	devel:libssl$secondaryArchSuffix >= 3
+	"
+BUILD_PREREQUIRES="
+	cmd:g++$secondaryArchSuffix
+	cmd:make
+	"
+
+BUILD()
+{
+	make $jobArgs -f Makefile.haiku
+	make -f Makefile.haiku catalogs
+}
+
+INSTALL()
+{
+	catalogsDir=$dataDir/locale/catalogs/x-vnd.atomozero-LANterna
+	mkdir -p $appsDir $dataDir/LANterna $catalogsDir
+
+	cp LANterna $appsDir
+	cp data/oui-sample.txt $dataDir/LANterna/oui.txt
+	cp locales/*.catalog $catalogsDir
+
+	addAppDeskbarSymlink $appsDir/LANterna
+}
