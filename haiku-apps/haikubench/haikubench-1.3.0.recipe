@@ -1,0 +1,68 @@
+SUMMARY="System and graphics benchmark suite"
+DESCRIPTION="HaikuBench measures how fast a Haiku system is: processor, \
+memory, caches, kernel primitives, messaging and graphics.
+
+Features:
+- System tests with adaptive sampling and statistical analysis
+- 2D tests of the app_server, from plain fills to blended bitmaps
+- OpenGL tests, with a comparison of the GPU and software rendering
+- Optional Vulkan compute test
+- A composite score in the style of SPEC
+- Results exported to Markdown and JSON
+- Scripting with hey"
+HOMEPAGE="https://github.com/atomozero/HaikuBench"
+COPYRIGHT="2025-2026 Andrea Bernardi"
+LICENSE="MIT"
+REVISION="1"
+SOURCE_URI="$HOMEPAGE/archive/refs/tags/v$portVersion.tar.gz"
+CHECKSUM_SHA256="455a8f56f66c43ce5586285b74060fad4610583c694937d6b1fc262bc40365f4"
+SOURCE_DIR="HaikuBench-$portVersion"
+
+ARCHITECTURES="all !x86_gcc2"
+SECONDARY_ARCHITECTURES="x86"
+
+USER_SETTINGS_FILES="
+	settings/HaikuBench_settings
+	"
+
+PROVIDES="
+	haikubench$secondaryArchSuffix = $portVersion
+	app:HaikuBench = $portVersion
+	"
+REQUIRES="
+	haiku$secondaryArchSuffix
+	lib:libGL$secondaryArchSuffix
+	lib:libGLU$secondaryArchSuffix
+	"
+
+BUILD_REQUIRES="
+	haiku${secondaryArchSuffix}_devel
+	devel:libGL$secondaryArchSuffix
+	devel:libGLU$secondaryArchSuffix
+	vulkan_headers
+	"
+BUILD_PREREQUIRES="
+	cmd:g++$secondaryArchSuffix
+	cmd:make
+	"
+
+BUILD()
+{
+	make $jobArgs
+	make catalogs
+}
+
+INSTALL()
+{
+	mkdir -p $appsDir $dataDir/locale/catalogs/x-vnd.HaikuBench
+
+	cp HaikuBench $appsDir
+	cp locales/*.catalog $dataDir/locale/catalogs/x-vnd.HaikuBench
+
+	addAppDeskbarSymlink $appsDir/HaikuBench
+}
+
+TEST()
+{
+	sh tests/run_all.sh
+}
