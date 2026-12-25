@@ -1,0 +1,81 @@
+SUMMARY="Share files over the local network with LocalSend devices"
+DESCRIPTION="LocalSend is a native Haiku client for the LocalSend v2.2 \
+protocol. It shares files and text messages over the local network with any \
+device running LocalSend (Android, iOS, Windows, macOS, Linux), without \
+internet access and without third-party servers.
+
+Features:
+- Device discovery, drag & drop, transfer history and favorites
+- Sharing through a link, for devices without LocalSend
+- A shared board, where Haiku peers publish files for each other
+- A Tracker add-on, and optional Deskbar and desktop replicants
+- Command line tools to send and to receive
+- Scripting with hey
+
+The interface is available in English, Italian, Japanese, Chinese and \
+Spanish."
+HOMEPAGE="https://github.com/atomozero/LocalSend"
+COPYRIGHT="2026 atomozero"
+LICENSE="MIT"
+REVISION="1"
+SOURCE_URI="$HOMEPAGE/archive/refs/tags/v$portVersion.tar.gz"
+CHECKSUM_SHA256="487aebe6d8742d23421179e0d571ded4411eb24ebdccf87a8bd30fddddcaeef0"
+SOURCE_DIR="LocalSend-$portVersion"
+
+# The Tracker add-on and the replicants are loaded into Tracker and Deskbar,
+# which are gcc2 programs on x86_gcc2: no use building them there with gcc 13.
+ARCHITECTURES="all !x86_gcc2"
+
+USER_SETTINGS_FILES="
+	settings/LocalSend directory
+	"
+
+PROVIDES="
+	localsend = $portVersion
+	app:LocalSend = $portVersion
+	cmd:localsend_receive = $portVersion
+	cmd:localsend_send = $portVersion
+	"
+REQUIRES="
+	haiku
+	lib:libcrypto
+	lib:libqrencode
+	lib:libssl
+	"
+
+BUILD_REQUIRES="
+	haiku_devel
+	devel:libcrypto >= 3
+	devel:libqrencode
+	devel:libssl >= 3
+	"
+BUILD_PREREQUIRES="
+	cmd:g++
+	cmd:make
+	"
+
+BUILD()
+{
+	make $jobArgs
+}
+
+INSTALL()
+{
+	mkdir -p $appsDir/LocalSend $binDir $addOnsDir/Tracker \
+		$dataDir/locale/catalogs/x-vnd.LocalSend
+
+	# The replicants have to be next to the application, which looks for them
+	# in its own directory.
+	cp LocalSend LocalSendDeskbar LocalSendDesktop $appsDir/LocalSend
+	cp localsend-receive localsend-send $binDir
+	cp "Send with LocalSend" $addOnsDir/Tracker
+	cp data/locale/catalogs/x-vnd.LocalSend/*.catalog \
+		$dataDir/locale/catalogs/x-vnd.LocalSend
+
+	addAppDeskbarSymlink $appsDir/LocalSend/LocalSend
+}
+
+TEST()
+{
+	make check
+}
