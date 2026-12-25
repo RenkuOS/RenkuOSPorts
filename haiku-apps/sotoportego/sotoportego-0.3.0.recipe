@@ -1,0 +1,64 @@
+SUMMARY="VPN client for OpenVPN, WireGuard and Tailscale"
+DESCRIPTION="Sotoportego is a native Haiku VPN client. A background server owns \
+the connections; the application and a command line tool drive it.
+
+- OpenVPN, through the openvpn program: imports .ovpn files
+- WireGuard and Tailscale, with their own implementations in the server: no \
+other program is needed
+- A map of the public VPN Gate servers"
+HOMEPAGE="https://github.com/atomozero/Sotoportego"
+COPYRIGHT="2026 atomozero"
+LICENSE="MIT"
+REVISION="1"
+SOURCE_URI="$HOMEPAGE/archive/refs/tags/v$portVersion.tar.gz"
+CHECKSUM_SHA256="dd038a770fe179de2c51e19c39063e15d96194585cf3db0ed47a9c8e3e0514e2"
+SOURCE_DIR="Sotoportego-$portVersion"
+
+ARCHITECTURES="all !x86_gcc2"
+SECONDARY_ARCHITECTURES="x86"
+
+USER_SETTINGS_FILES="
+	settings/Sotoportego directory
+	"
+
+PROVIDES="
+	sotoportego$secondaryArchSuffix = $portVersion
+	app:Sotoportego = $portVersion
+	cmd:sotoportego_cli = $portVersion
+	"
+REQUIRES="
+	haiku$secondaryArchSuffix
+	cmd:openvpn
+	lib:libcrypto$secondaryArchSuffix
+	lib:libssl$secondaryArchSuffix
+	"
+
+BUILD_REQUIRES="
+	haiku${secondaryArchSuffix}_devel
+	devel:libcrypto$secondaryArchSuffix >= 3
+	devel:libssl$secondaryArchSuffix >= 3
+	"
+BUILD_PREREQUIRES="
+	makefile_engine
+	cmd:g++$secondaryArchSuffix
+	cmd:make
+	"
+
+BUILD()
+{
+	make $jobArgs OBJ_DIR=objects
+}
+
+INSTALL()
+{
+	mkdir -p $appsDir/Sotoportego $binDir
+
+	cp src/gui/objects/Sotoportego \
+		src/server/objects/sotoportego_server \
+		src/cli/objects/sotoportego_cli \
+		$appsDir/Sotoportego
+
+	symlinkRelative -s $appsDir/Sotoportego/sotoportego_cli $binDir
+
+	addAppDeskbarSymlink $appsDir/Sotoportego/Sotoportego
+}
