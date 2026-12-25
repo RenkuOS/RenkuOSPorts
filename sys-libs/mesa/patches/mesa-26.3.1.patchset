@@ -8995,3 +8995,52 @@ index 6cf0953..689f688 100644
 -- 
 2.54.0 (Apple Git-157)
 
+From 0885dc81261203f8e5f7519153db1291a50bb5af Mon Sep 17 00:00:00 2001
+From: DruSatori <dru@druware.com>
+Date: Fri, 25 Dec 2026 17:27:20 -0500
+Subject: [PATCH 16/16] egl/haiku: keep the last window size when the window
+ reports 0x0
+
+BitmapHook::GetSize() answers 0x0 when it cannot lock its window in
+time, for example during a resize. update_size() took that as the new
+size, so the next validation asked the software display target for a
+BBitmap of BRect(0, 0, 2^32 - 1, 2^32 - 1) ("bitmap bounds is much too
+large"), and eglQuerySurface() reported 0x0. Both now keep the last
+size until the window answers again.
+---
+ src/egl/drivers/haiku/egl_haiku.cpp | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/egl/drivers/haiku/egl_haiku.cpp b/src/egl/drivers/haiku/egl_haiku.cpp
+index 689f688f..21d88080 100644
+--- a/src/egl/drivers/haiku/egl_haiku.cpp
++++ b/src/egl/drivers/haiku/egl_haiku.cpp
+@@ -579,6 +579,11 @@ update_size(struct hgl_buffer *buffer)
+    if (buffer->winsysContext == NULL)
+       return;
+    ((BitmapHook *)buffer->winsysContext)->GetSize(newWidth, newHeight);
++   // GetSize() says 0x0 when it cannot lock the window in time (during a
++   // resize, for example): keep the last size then. A 0 size would ask the
++   // display target for a bitmap of 2^32 pixels.
++   if (newWidth == 0 || newHeight == 0)
++      return;
+    if (buffer->newWidth != newWidth || buffer->newHeight != newHeight) {
+       buffer->newWidth = newWidth;
+       buffer->newHeight = newHeight;
+@@ -599,8 +604,11 @@ haiku_query_surface(_EGLDisplay *disp, _EGLSurface *surf, EGLint attribute,
+       if (hook != NULL) {
+          uint32_t width, height;
+          hook->GetSize(width, height);
+-         surf->Width = width;
+-         surf->Height = height;
++         // 0x0: the window could not be asked (see update_size())
++         if (width != 0 && height != 0) {
++            surf->Width = width;
++            surf->Height = height;
++         }
+       }
+    }
+    return _eglQuerySurface(disp, surf, attribute, value);
+-- 
+2.54.0 (Apple Git-157)
+
