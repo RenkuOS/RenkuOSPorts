@@ -6,7 +6,7 @@ Vulkan rendering to RenkuOS applications."
 HOMEPAGE="https://www.mesa3d.org/"
 COPYRIGHT="1999-2026 Brian Paul"
 LICENSE="MIT"
-REVISION="6"
+REVISION="7"
 SOURCE_URI="https://archive.mesa3d.org/mesa-${portVersion}.tar.xz"
 CHECKSUM_SHA256="4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961"
 PATCHES="mesa-$portVersion.patchset"
@@ -45,7 +45,8 @@ SUMMARY_eglvnd="The Mesa glvnd rendering drivers"
 DESCRIPTION_eglvnd="This glvnd rendering driver package provides \
 software pipe rendering (with LLVM-boosted performance) and, on x86_64, \
 hardware rendering with radeonsi on AMD GPUs that RenkuOS's radeon_hd \
-render node supports (Stoney so far)."
+render node supports (Stoney so far), and on arm64 with v3d on the \
+Raspberry Pi 4 (bcm2711_v3d render node)."
 
 PROVIDES_eglvnd="
 	mesa${secondaryArchSuffix}_eglvnd = $portVersion
@@ -108,16 +109,21 @@ BUILD()
 
 	# radeonsi on RenkuOS's radeon_hd render node, x86_64 only. It
 	# compiles shaders with ACO; LLVM stays for llvmpipe and lavapipe.
-	local galliumDrivers=llvmpipe amdOptions=
+	local galliumDrivers=llvmpipe gpuOptions=
 	if [ "$effectiveTargetArchitecture" = x86_64 ]; then
 		galliumDrivers=llvmpipe,radeonsi
-		amdOptions="-Damdgpu-haiku=true -Damd-use-llvm=false"
+		gpuOptions="-Damdgpu-haiku=true -Damd-use-llvm=false"
+	fi
+	# v3d on the Raspberry Pi 4's bcm2711_v3d render node, arm64 only.
+	if [ "$effectiveTargetArchitecture" = arm64 ]; then
+		galliumDrivers=llvmpipe,v3d
+		gpuOptions="-Dv3d-haiku=true"
 	fi
 
 	meson build \
 		-Degl=enabled -Dglvnd=enabled -Dglx=disabled -Dplatforms=haiku \
 		-Dgallium-rusticl=false \
-		-Dgallium-drivers=$galliumDrivers $amdOptions \
+		-Dgallium-drivers=$galliumDrivers $gpuOptions \
 		-Dvulkan-drivers=swrast \
 		-Dvulkan-icd-dir=$addOnsDir/vulkan/icd.d \
 		--buildtype=debugoptimized \
