@@ -1,0 +1,29 @@
+From 73eace6876411acd9d4e472f73d7e190aa1398d3 Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Sat, 26 Dec 2026 00:48:43 +0100
+Subject: [PATCH] Stop the preview when the application is asked to quit
+
+BubiCamApp::QuitRequested() did not ask the windows, so quitting from
+outside (hey, the shutdown of the system) skipped the cleanup in
+MainWindow::QuitRequested(). With the preview running, the thread of the
+video node then crashed in SharedBufferList::Lock().
+---
+ src/BubiCamApp.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/BubiCamApp.cpp b/src/BubiCamApp.cpp
+index 9a5846e..99a7e72 100644
+--- a/src/BubiCamApp.cpp
++++ b/src/BubiCamApp.cpp
+@@ -165,7 +165,10 @@ BubiCamApp::QuitRequested()
+ 	// Arm the emergency exit watchdog
+ 	fLastPing.store(system_time());
+ 	fQuitTriggered.store(true);
+-	return true;
++
++	// Let the windows quit first: MainWindow stops the preview and releases
++	// the media nodes, whose threads must not outlive the media roster.
++	return BApplication::QuitRequested();
+ }
+ 
+ 
