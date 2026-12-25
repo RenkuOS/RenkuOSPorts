@@ -1,0 +1,66 @@
+SUMMARY="Viewer for Tesla Sentry and Dashcam recordings"
+DESCRIPTION="TeslaViewer is a native Haiku application to review the Sentry \
+and Dashcam recordings on a TeslaCam USB drive. The original MP4 files are \
+played as they are, without conversion.
+
+Features:
+- The four cameras in a synchronized grid, each of which can be maximized
+- One timeline for all the clips of an event, with a mark at the alarm
+- Playback speeds from 0.25x to 4x
+- An event list with thumbnails and a date filter
+- A map with OpenStreetMap tiles and clickable event pins
+- PNG snapshots, and export of the four cameras to one MP4 file"
+HOMEPAGE="https://github.com/atomozero/TeslaViewer"
+COPYRIGHT="2026 atomozero"
+LICENSE="MIT"
+REVISION="1"
+SOURCE_URI="$HOMEPAGE/archive/refs/tags/v$portVersion.tar.gz"
+CHECKSUM_SHA256="3cb6d720b6a1d9779cd3e4826b230f735e4fa3a47b2b06d77cf09dfd8ad06bd9"
+SOURCE_DIR="TeslaViewer-$portVersion"
+
+ARCHITECTURES="all !x86_gcc2"
+SECONDARY_ARCHITECTURES="x86"
+
+USER_SETTINGS_FILES="
+	settings/TeslaViewer
+	"
+
+PROVIDES="
+	teslaviewer$secondaryArchSuffix = $portVersion
+	app:TeslaViewer = $portVersion
+	"
+REQUIRES="
+	haiku$secondaryArchSuffix
+	cmd:curl
+	cmd:ffmpeg
+	"
+
+BUILD_REQUIRES="
+	haiku${secondaryArchSuffix}_devel
+	"
+BUILD_PREREQUIRES="
+	cmd:g++$secondaryArchSuffix
+	cmd:make
+	"
+
+BUILD()
+{
+	make $jobArgs
+	make catalogs
+}
+
+INSTALL()
+{
+	mkdir -p $appsDir $dataDir/locale/catalogs/x-vnd.tesla-sentry-viewer
+
+	cp TeslaViewer $appsDir
+	cp locales/*.catalog \
+		$dataDir/locale/catalogs/x-vnd.tesla-sentry-viewer
+
+	addAppDeskbarSymlink $appsDir/TeslaViewer
+}
+
+TEST()
+{
+	make test
+}
