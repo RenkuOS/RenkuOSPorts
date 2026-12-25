@@ -40,9 +40,12 @@ REQUIRES_devel="
 	"
 
 # The CUPS driver: CUPS is built for the primary architecture only, and not
-# for x86_gcc2.
+# for x86_gcc2. The arm64 repository has no cups package yet either, and its
+# build guest cannot download the sources to build one on the way: take arm64
+# out of this test once cups is built there.
 withCups=
-if [ -z "$secondaryArchSuffix" ] && [ "$targetArchitecture" != x86_gcc2 ]; then
+if [ -z "$secondaryArchSuffix" ] && [ "$targetArchitecture" != x86_gcc2 ] \
+	&& [ "$targetArchitecture" != arm64 ]; then
 	withCups=yes
 fi
 
