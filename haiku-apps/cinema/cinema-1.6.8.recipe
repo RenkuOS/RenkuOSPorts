@@ -1,0 +1,70 @@
+SUMMARY="Browse and play online videos, live TV and your own films"
+DESCRIPTION="Cinema shows videos as big pictures, by category, by channel or \
+for a search, and plays them. It finds them on YouTube (with yt-dlp), in the \
+public domain films of the Internet Archive, on PeerTube and through \
+BitTorrent, among the free TV channels of every country, and in the folders \
+with your own films and series.
+
+Channels can be kept as tabs, favorites given a star, and videos downloaded \
+to be watched offline."
+HOMEPAGE="https://github.com/atomozero/Cinema"
+COPYRIGHT="2026 Andrea Bernardi"
+LICENSE="MIT"
+REVISION="1"
+SOURCE_URI="$HOMEPAGE/archive/refs/tags/v$portVersion.tar.gz"
+CHECKSUM_SHA256="9ab5b68abb61248b304475b844e15787fe96f78998ecb7a44bf33b0c39a099f7"
+SOURCE_DIR="Cinema-$portVersion"
+
+ARCHITECTURES="all !x86_gcc2"
+SECONDARY_ARCHITECTURES="x86"
+
+USER_SETTINGS_FILES="
+	settings/Cinema directory
+	"
+
+PROVIDES="
+	cinema$secondaryArchSuffix = $portVersion
+	app:Cinema = $portVersion
+	"
+REQUIRES="
+	haiku$secondaryArchSuffix
+	cmd:curl
+	cmd:python3
+	cmd:yt_dlp
+	lib:libavcodec$secondaryArchSuffix
+	lib:libavformat$secondaryArchSuffix
+	lib:libavutil$secondaryArchSuffix
+	lib:libswresample$secondaryArchSuffix
+	lib:libswscale$secondaryArchSuffix
+	"
+
+BUILD_REQUIRES="
+	haiku${secondaryArchSuffix}_devel
+	devel:libavcodec$secondaryArchSuffix >= 60
+	devel:libavformat$secondaryArchSuffix >= 60
+	devel:libavutil$secondaryArchSuffix >= 58
+	devel:libswresample$secondaryArchSuffix >= 4
+	devel:libswscale$secondaryArchSuffix >= 7
+	"
+BUILD_PREREQUIRES="
+	cmd:g++$secondaryArchSuffix
+	cmd:make
+	"
+
+BUILD()
+{
+	make $jobArgs
+}
+
+INSTALL()
+{
+	mkdir -p $appsDir/Cinema \
+		$dataDir/locale/catalogs/x-vnd.atomozero-Cinema
+
+	# Cinema looks for its helper in its own directory.
+	cp objects/Cinema helper/cinema-helper.py $appsDir/Cinema
+	cp objects/catalogs/*.catalog \
+		$dataDir/locale/catalogs/x-vnd.atomozero-Cinema
+
+	addAppDeskbarSymlink $appsDir/Cinema/Cinema
+}
