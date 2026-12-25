@@ -6,7 +6,7 @@ Vulkan rendering to RenkuOS applications."
 HOMEPAGE="https://www.mesa3d.org/"
 COPYRIGHT="1999-2026 Brian Paul"
 LICENSE="MIT"
-REVISION="7"
+REVISION="8"
 SOURCE_URI="https://archive.mesa3d.org/mesa-${portVersion}.tar.xz"
 CHECKSUM_SHA256="4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961"
 PATCHES="mesa-$portVersion.patchset"
@@ -43,10 +43,10 @@ REQUIRES_devel="
 
 SUMMARY_eglvnd="The Mesa glvnd rendering drivers"
 DESCRIPTION_eglvnd="This glvnd rendering driver package provides \
-software pipe rendering (with LLVM-boosted performance) and, on x86_64, \
-hardware rendering with radeonsi on AMD GPUs that RenkuOS's radeon_hd \
-render node supports (Stoney so far), and on arm64 with v3d on the \
-Raspberry Pi 4 (bcm2711_v3d render node)."
+software pipe rendering (with LLVM-boosted performance; on arm64 for now \
+without LLVM) and, on x86_64, hardware rendering with radeonsi on AMD \
+GPUs that RenkuOS's radeon_hd render node supports (Stoney so far), and \
+on arm64 with v3d on the Raspberry Pi 4 (bcm2711_v3d render node)."
 
 PROVIDES_eglvnd="
 	mesa${secondaryArchSuffix}_eglvnd = $portVersion
@@ -58,18 +58,23 @@ REQUIRES_eglvnd="
 	lib:libz$secondaryArchSuffix
 	"
 
-SUMMARY_lavapipe="Vulkan software rasteriser driver"
-DESCRIPTION_lavapipe="Lavapipe is Mesa's software-based Vulkan 1.4 \
+# No LLVM on arm64 for now: llvmpipe built with LLVM 21 renders one row off
+# there (under investigation). arm64 builds softpipe (and v3d) instead, and
+# no lavapipe, which needs LLVM.
+if [ "$effectiveTargetArchitecture" != arm64 ]; then
+	SUMMARY_lavapipe="Vulkan software rasteriser driver"
+	DESCRIPTION_lavapipe="Lavapipe is Mesa's software-based Vulkan 1.4 \
 implementation akin to LLVMpipe for OpenGL."
 
-PROVIDES_lavapipe="
-	mesa${secondaryArchSuffix}_lavapipe = $portVersion
-	"
-REQUIRES_lavapipe="
-	lib:libexpat$secondaryArchSuffix
-	lib:libLLVM$secondaryArchSuffix >= $llvmMajor
-	lib:libz$secondaryArchSuffix
-	"
+	PROVIDES_lavapipe="
+		mesa${secondaryArchSuffix}_lavapipe = $portVersion
+		"
+	REQUIRES_lavapipe="
+		lib:libexpat$secondaryArchSuffix
+		lib:libLLVM$secondaryArchSuffix >= $llvmMajor
+		lib:libz$secondaryArchSuffix
+		"
+fi
 # We require libglvnd_devel for now for clairity since there is no
 # libglvnd.so and mesa 22.x provides our devel:libGL
 BUILD_REQUIRES="
@@ -99,9 +104,18 @@ BUILD_PREREQUIRES="
 	cmd:which
 	"
 
-defineDebugInfoPackage mesa$secondaryArchSuffix \
-	"${addOnsDir/mesa$secondaryArchSuffix/mesa${secondaryArchSuffix}_eglvnd}/opengl/egl_vendor.d/libEGL_mesa.so.0" \
-	"${addOnsDir/mesa$secondaryArchSuffix/mesa${secondaryArchSuffix}_lavapipe}/vulkan/icd.d/libvulkan_lvp.so" \
+if [ "$effectiveTargetArchitecture" = arm64 ]; then
+	REQUIRES="${REQUIRES/lib:libLLVM$secondaryArchSuffix}"
+	REQUIRES_eglvnd="${REQUIRES_eglvnd/lib:libLLVM$secondaryArchSuffix}"
+	BUILD_REQUIRES="${BUILD_REQUIRES/devel:libLLVM$secondaryArchSuffix >= $llvmMajor}"
+	BUILD_PREREQUIRES="${BUILD_PREREQUIRES/cmd:llvm_config >= $llvmMajor}"
+	defineDebugInfoPackage mesa$secondaryArchSuffix \
+		"${addOnsDir/mesa$secondaryArchSuffix/mesa${secondaryArchSuffix}_eglvnd}/opengl/egl_vendor.d/libEGL_mesa.so.0"
+else
+	defineDebugInfoPackage mesa$secondaryArchSuffix \
+		"${addOnsDir/mesa$secondaryArchSuffix/mesa${secondaryArchSuffix}_eglvnd}/opengl/egl_vendor.d/libEGL_mesa.so.0" \
+		"${addOnsDir/mesa$secondaryArchSuffix/mesa${secondaryArchSuffix}_lavapipe}/vulkan/icd.d/libvulkan_lvp.so"
+fi
 
 BUILD()
 {
@@ -113,22 +127,24 @@ BUILD()
 
 	# radeonsi on RenkuOS's radeon_hd render node, x86_64 only. It
 	# compiles shaders with ACO; LLVM stays for llvmpipe and lavapipe.
-	local galliumDrivers=llvmpipe gpuOptions=
+	local galliumDrivers=llvmpipe gpuOptions= vulkanDrivers=swrast
 	if [ "$effectiveTargetArchitecture" = x86_64 ]; then
 		galliumDrivers=llvmpipe,radeonsi
 		gpuOptions="-Damdgpu-haiku=true -Damd-use-llvm=false"
 	fi
 	# v3d on the Raspberry Pi 4's bcm2711_v3d render node, arm64 only.
+	# No LLVM there for now (see lavapipe above): softpipe, no Vulkan.
 	if [ "$effectiveTargetArchitecture" = arm64 ]; then
-		galliumDrivers=llvmpipe,v3d
-		gpuOptions="-Dv3d-haiku=true"
+		galliumDrivers=softpipe,v3d
+		gpuOptions="-Dv3d-haiku=true -Dllvm=disabled"
+		vulkanDrivers=
 	fi
 
 	meson build \
 		-Degl=enabled -Dglvnd=enabled -Dglx=disabled -Dplatforms=haiku \
 		-Dgallium-rusticl=false \
 		-Dgallium-drivers=$galliumDrivers $gpuOptions \
-		-Dvulkan-drivers=swrast \
+		-Dvulkan-drivers=$vulkanDrivers \
 		-Dvulkan-icd-dir=$addOnsDir/vulkan/icd.d \
 		--buildtype=debugoptimized \
 		--prefix=$prefix \
@@ -148,9 +164,13 @@ INSTALL()
 	mkdir -p $addOnsDir/opengl/egl_vendor.d
 	mv $libDir/libEGL_mesa.so* "$addOnsDir/opengl/egl_vendor.d/"
 
-	# Vulkan lavapipe driver
-	mv $libDir/libvulkan_lvp.so \
-		"$addOnsDir/vulkan/icd.d"
+	# Vulkan lavapipe driver (not on arm64)
+	local lavapipe=1
+	[ "$effectiveTargetArchitecture" = arm64 ] && lavapipe=
+	if [ -n "$lavapipe" ]; then
+		mv $libDir/libvulkan_lvp.so \
+			"$addOnsDir/vulkan/icd.d"
+	fi
 
 	# remove stock glvnd json
 	rm -rf $dataDir/glvnd
@@ -163,14 +183,18 @@ INSTALL()
 	cp "$portDir/additional-files/50_mesa.json" "$addOnsDir/opengl/egl_vendor.d/"
 	# Configure vulkan lavapipe render (Fix path)
 	# (named after the CPU: lvp_icd.x86_64.json, lvp_icd.aarch64.json)
-	sed -i "s/\/packages\/mesa-.*\/.self\/lib\/libvulkan_lvp.so/.\/libvulkan_lvp.so/" $addOnsDir/vulkan/icd.d/lvp_icd.*.json
+	if [ -n "$lavapipe" ]; then
+		sed -i "s/\/packages\/mesa-.*\/.self\/lib\/libvulkan_lvp.so/.\/libvulkan_lvp.so/" $addOnsDir/vulkan/icd.d/lvp_icd.*.json
+	fi
 
 	# Set some nice version info
 	appVersion=${portVersion//\./ }
 	setversion "$addOnsDir/opengl/egl_vendor.d/libEGL_mesa.so.0.0.0" -app $appVersion -long \
 		"Mesa EGL rendering drivers"
-	setversion "$addOnsDir/vulkan/icd.d/libvulkan_lvp.so" -app $appVersion -long \
-		"Vulkan software rasteriser driver"
+	if [ -n "$lavapipe" ]; then
+		setversion "$addOnsDir/vulkan/icd.d/libvulkan_lvp.so" -app $appVersion -long \
+			"Vulkan software rasteriser driver"
+	fi
 	fixPkgconfig
 
 	# devel package
@@ -185,13 +209,15 @@ INSTALL()
 		"$addOnsDir/opengl/egl_vendor.d/50_mesa.json"
 
 	# lavapipe renderer package
-	packageEntries lavapipe \
-		"$addOnsDir/vulkan/icd.d/libvulkan_lvp.so" \
-		"$addOnsDir"/vulkan/icd.d/lvp_icd.*.json
+	if [ -n "$lavapipe" ]; then
+		packageEntries lavapipe \
+			"$addOnsDir/vulkan/icd.d/libvulkan_lvp.so" \
+			"$addOnsDir"/vulkan/icd.d/lvp_icd.*.json
+		rmdir "$addOnsDir/vulkan/icd.d"
+		rmdir "$addOnsDir/vulkan"
+	fi
 
 	# Remove empty directories from mesa package
-	rmdir "$addOnsDir/vulkan/icd.d"
-	rmdir "$addOnsDir/vulkan"
 	rmdir "$addOnsDir/opengl/egl_vendor.d"
 	rmdir "$addOnsDir/opengl"
 }
