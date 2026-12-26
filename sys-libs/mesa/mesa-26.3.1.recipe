@@ -6,7 +6,7 @@ Vulkan rendering to RenkuOS applications."
 HOMEPAGE="https://www.mesa3d.org/"
 COPYRIGHT="1999-2026 Brian Paul"
 LICENSE="MIT"
-REVISION="6"
+REVISION="7"
 SOURCE_URI="https://archive.mesa3d.org/mesa-${portVersion}.tar.xz"
 CHECKSUM_SHA256="4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961"
 PATCHES="mesa-$portVersion.patchset"
@@ -21,6 +21,14 @@ libVersionCompat="$libVersion compat >= ${libVersion%%.*}"
 
 # Mesa is tightly coupled to llvm versions
 llvmMajor=21
+
+# The PowerVR BXE-4-32 of the StarFive JH7110 (powervr_jh7110 kernel
+# driver). The driver precompiles its internal shaders with mesa_clc,
+# Mesa's OpenCL C compiler, which needs clang, LLVMSPIRVLib and libclc.
+vulkanDrivers=swrast
+if [ "$targetArchitecture" = riscv64 ]; then
+	vulkanDrivers=swrast,imagination
+fi
 
 PROVIDES="
 	mesa$secondaryArchSuffix = $portVersion
@@ -65,6 +73,23 @@ PROVIDES_lavapipe="
 REQUIRES_lavapipe="
 	lib:libLLVM$secondaryArchSuffix >= $llvmMajor
 	"
+
+if [ "$targetArchitecture" = riscv64 ]; then
+	SUMMARY_powervr="Vulkan driver for the PowerVR GPU of the JH7110"
+	DESCRIPTION_powervr="Mesa's Vulkan driver for Imagination's PowerVR \
+Rogue GPUs, on the PowerVR BXE-4-32 of the StarFive JH7110 through the \
+powervr_jh7110 kernel driver. Mesa does not consider it conformant yet: \
+it only loads with PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1 set."
+
+	PROVIDES_powervr="
+		mesa${secondaryArchSuffix}_powervr = $portVersion
+		"
+	REQUIRES_powervr="
+		haiku$secondaryArchSuffix
+		lib:libz$secondaryArchSuffix
+		"
+fi
+
 # We require libglvnd_devel for now for clairity since there is no
 # libglvnd.so and mesa 22.x provides our devel:libGL
 BUILD_REQUIRES="
@@ -75,6 +100,14 @@ BUILD_REQUIRES="
 	devel:libexpat$secondaryArchSuffix
 	devel:libvulkan$secondaryArchSuffix
 	"
+if [ "$targetArchitecture" = riscv64 ]; then
+	BUILD_REQUIRES+="
+		devel:libclang_cpp$secondaryArchSuffix >= $llvmMajor
+		devel:libclc
+		devel:libLLVMSPIRVLib$secondaryArchSuffix >= $llvmMajor
+		devel:libSPIRV_Tools$secondaryArchSuffix
+		"
+fi
 BUILD_PREREQUIRES="
 	python3.10$secondaryArchSuffix
 	mako_python310
@@ -113,12 +146,16 @@ BUILD()
 		galliumDrivers=llvmpipe,radeonsi
 		amdOptions="-Damdgpu-haiku=true -Damd-use-llvm=false"
 	fi
+	# OpenGL on the PowerVR Vulkan driver, with GALLIUM_DRIVER=zink.
+	if [ "$targetArchitecture" = riscv64 ]; then
+		galliumDrivers=llvmpipe,zink
+	fi
 
 	meson build \
 		-Degl=enabled -Dglvnd=enabled -Dglx=disabled -Dplatforms=haiku \
 		-Dgallium-rusticl=false \
 		-Dgallium-drivers=$galliumDrivers $amdOptions \
-		-Dvulkan-drivers=swrast \
+		-Dvulkan-drivers=$vulkanDrivers \
 		-Dvulkan-icd-dir=$addOnsDir/vulkan/icd.d \
 		--buildtype=debugoptimized \
 		--prefix=$prefix \
@@ -142,6 +179,13 @@ INSTALL()
 	mv $libDir/libvulkan_lvp.so \
 		"$addOnsDir/vulkan/icd.d"
 
+	# Vulkan PowerVR driver, next to its manifest like lavapipe
+	if [ "$targetArchitecture" = riscv64 ]; then
+		mv $libDir/libvulkan_powervr_mesa.so "$addOnsDir/vulkan/icd.d"
+		sed -i "s/\"library_path\": \".*libvulkan_powervr_mesa.so\"/\"library_path\": \".\/libvulkan_powervr_mesa.so\"/" \
+			$addOnsDir/vulkan/icd.d/powervr_mesa_icd.*.json
+	fi
+
 	# remove stock glvnd json
 	rm -rf $dataDir/glvnd
 	# remove dri stuff
@@ -152,7 +196,7 @@ INSTALL()
 	# Configure Mesa EGL Vendor Renderer
 	cp "$portDir/additional-files/50_mesa.json" "$addOnsDir/opengl/egl_vendor.d/"
 	# Configure vulkan lavapipe render (Fix path)
-	sed -i "s/\/packages\/mesa-.*\/.self\/lib\/libvulkan_lvp.so/.\/libvulkan_lvp.so/" $addOnsDir/vulkan/icd.d/lvp_icd.x86_64.json
+	sed -i "s/\/packages\/mesa-.*\/.self\/lib\/libvulkan_lvp.so/.\/libvulkan_lvp.so/" $addOnsDir/vulkan/icd.d/lvp_icd.*.json
 
 	# Set some nice version info
 	appVersion=${portVersion//\./ }
@@ -176,7 +220,16 @@ INSTALL()
 	# lavapipe renderer package
 	packageEntries lavapipe \
 		"$addOnsDir/vulkan/icd.d/libvulkan_lvp.so" \
-		"$addOnsDir/vulkan/icd.d/lvp_icd.x86_64.json"
+		"$addOnsDir/vulkan/icd.d"/lvp_icd.*.json
+
+	# PowerVR renderer package
+	if [ "$targetArchitecture" = riscv64 ]; then
+		setversion "$addOnsDir/vulkan/icd.d/libvulkan_powervr_mesa.so" \
+			-app $appVersion -long "Vulkan driver for PowerVR GPUs"
+		packageEntries powervr \
+			"$addOnsDir/vulkan/icd.d/libvulkan_powervr_mesa.so" \
+			"$addOnsDir/vulkan/icd.d"/powervr_mesa_icd.*.json
+	fi
 
 	# Remove empty directories from mesa package
 	rmdir "$addOnsDir/vulkan/icd.d"
