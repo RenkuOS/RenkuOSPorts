@@ -7582,3 +7582,1465 @@ index f5d6a24..9aa2836 100644
 -- 
 2.56.1
 
+From 4ad17d10bf4ff4b390f96bf64f26cc038cf5a587 Mon Sep 17 00:00:00 2001
+From: DruSatori <dru@druware.com>
+Date: Thu, 24 Dec 2026 22:34:21 -0500
+Subject: [PATCH 12/15] haiku: libdrm declarations for v3d on RenkuOS
+
+Mesa's v3d driver talks to RenkuOS's bcm2711_v3d render node (the
+Raspberry Pi 4's V3D 4.2, /dev/gpu/bcm2711_v3d) through a few libdrm
+calls. Like radeonsi, it gets them from include/haiku-libdrm:
+
+- v3d_haiku.h: the node's interface, a copy of RenkuOS/Source's
+  headers/private/graphics/v3d/v3d_haiku.h (MIT, from air/OS), which
+  haiku_devel doesn't ship. It is pinned to Source commit 04cd252cb2,
+  PR #2061, the first of the bcm2711_v3d series #2061-#2072, which is
+  not merged yet: compare the copy with the merged header before this
+  goes in.
+- v3d_haiku_drm.h: drmIoctl() and the sync object calls for the node,
+  and two calls for fences by job number (no sync files). The next
+  patch implements them in src/broadcom/common/v3d_haiku_drm.c.
+- xf86drm.h includes v3d_haiku_drm.h instead of its inline ENOSYS
+  drmIoctl() when -DHAIKU_LIBDRM_V3D is set, which only the v3d
+  targets get (next patch). radeonsi's targets see no change.
+
+Ported-from: RenkuOS/Source 04cd252cb2 (PR #2061) headers/private/graphics/v3d/v3d_haiku.h
+Ported-from-license: MIT
+Ported-from: airos-works/haiku master@f9f3d31432 headers/private/graphics/v3d/v3d_haiku.h
+Ported-from-license: MIT
+Assisted-by: Claude Opus 5.5
+Signed-off-by: DruSatori <dru@druware.com>
+---
+ include/haiku-libdrm/README.renku    |  21 +++-
+ include/haiku-libdrm/v3d_haiku.h     | 173 +++++++++++++++++++++++++++
+ include/haiku-libdrm/v3d_haiku_drm.h |  65 ++++++++++
+ include/haiku-libdrm/xf86drm.h       |   8 +-
+ 4 files changed, 265 insertions(+), 2 deletions(-)
+ create mode 100644 include/haiku-libdrm/v3d_haiku.h
+ create mode 100644 include/haiku-libdrm/v3d_haiku_drm.h
+
+diff --git a/include/haiku-libdrm/README.renku b/include/haiku-libdrm/README.renku
+index 15d1a53..79fd41d 100644
+--- a/include/haiku-libdrm/README.renku
++++ b/include/haiku-libdrm/README.renku
+@@ -38,5 +38,24 @@ instead of a pkg-config libdrm_amdgpu dependency when that option is set.
+                  it in step with the kernel, the way Mesa keeps
+                  include/drm-uapi in step with Linux.
+ 
++  v3d_haiku.h    The bcm2711_v3d render node's interface (Raspberry Pi 4),
++                 a copy of headers/private/graphics/v3d/v3d_haiku.h from
++                 RenkuOS/Source commit 04cd252cb2 (PR #2061, the first of
++                 the bcm2711_v3d series #2061-#2072, not merged yet; MIT,
++                 from air/OS), which haiku_devel doesn't ship. Keep it in
++                 step with the kernel, as radeon_gpu.h, and compare it with
++                 the merged header once the series is in.
++                 Ported-from: RenkuOS/Source 04cd252cb2 (PR #2061)
++                 headers/private/graphics/v3d/v3d_haiku.h
++                 Ported-from-license: MIT
++
++  v3d_haiku_drm.h
++                 RenkuOS shim, MIT (new code): drmIoctl() and the sync
++                 object calls of Mesa's v3d driver on that node. xf86drm.h
++                 includes it instead of its own drmIoctl() for the v3d
++                 targets only (-Dv3d-haiku=true, dep_v3d_haiku);
++                 src/broadcom/common/v3d_haiku_drm.c implements it.
++
+ Do not add libdrm sources here: anything the back end needs at run time
+-belongs in src/amd/common/haiku/.
++belongs in src/amd/common/haiku/ (radeonsi) or src/broadcom/common/
++(v3d).
+diff --git a/include/haiku-libdrm/v3d_haiku.h b/include/haiku-libdrm/v3d_haiku.h
+new file mode 100644
+index 0000000..a81cc88
+--- /dev/null
++++ b/include/haiku-libdrm/v3d_haiku.h
+@@ -0,0 +1,173 @@
++/*
++ * Copyright 2026, air/OS. All rights reserved.
++ * Copyright 2026, RenkuOS contributors.
++ * Distributed under the terms of the MIT License.
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef _V3D_HAIKU_H
++#define _V3D_HAIKU_H
++
++
++/*	The interface of the V3D render node of the Raspberry Pi 4
++	(/dev/gpu/bcm2711_v3d, driver bcm2711_v3d).
++
++	The requests carry the structures of the DRM V3D interface (v3d_drm.h,
++	MIT licensed, from Mesa's sources), so Mesa's v3d and v3dv drivers need
++	no translation. What differs:
++
++	- Use the four-argument ioctl(fd, op, &request, sizeof(request)): the
++	  length must match the request's structure exactly. Open the node with
++	  O_CLOEXEC: each open file descriptor is one client, and everything it
++	  created is freed when it is closed.
++	- Buffers are mapped by the driver: V3D_HAIKU_MMAP_BO clones the buffer
++	  into the calling team and returns the address in drm_v3d_mmap_bo's
++	  "offset". Unmap with delete_area(area_for(address)).
++	- There are no DRM sync objects or sync files. Jobs run strictly in the
++	  order they were submitted and every job has a sequence number; a
++	  "sync object" here just remembers the number of the last job it was
++	  given as out_sync (also through the multi-sync extension), or that it
++	  was signalled or reset by hand. in_sync handles are accepted and
++	  ignored: the order already guarantees what they ask for.
++	- No PRIME/dma-buf, and no import of other memory as buffer objects
++	  (V3D_HAIKU_IMPORT_BO is reserved and fails with B_NOT_SUPPORTED).
++
++	Isolation, as with Linux's v3d driver: all clients share one GPU address
++	space (V3D 4.2 has one MMU context), and a job may use any GPU address,
++	not only those of the buffers it names. So any client can read and write
++	every other client's buffer objects through the GPU. The GPU can reach
++	only buffer objects (kernel-allocated, locked memory), never other
++	memory of a team or the kernel: its page table maps nothing else, and
++	faulting accesses go to a scratch page.
++
++	Limits: the buffer objects of one team (all its open files, including
++	buffers that only its queued jobs still hold) may lock at most a quarter
++	of the RAM, those of all teams together half of it, and an open file
++	may hold at most 65536 sync objects; beyond that the requests fail with
++	B_NO_MEMORY. These limits cover the memory the GPU can reach: a buffer
++	the client still has mapped (MMAP_BO) after closing it lives on in that
++	mapping, as any memory of the team. An open file may have at most 64
++	jobs queued or running, all files together 256; beyond that a submit
++	fails with B_WOULD_BLOCK (wait for one of the file's jobs and retry).
++	After a reset that the core did not survive, requests that need it fail
++	with B_DEVICE_NOT_FOUND. */
++
++
++#include <Drivers.h>
++#include <SupportDefs.h>
++
++
++#define V3D_HAIKU_DEVICE_PATH	"/dev/gpu/bcm2711_v3d"
++
++enum {
++	V3D_HAIKU_FIRST_OP = B_DEVICE_OP_CODES_END + 0x7600,
++
++	// struct drm_v3d_*
++	V3D_HAIKU_GET_PARAM = V3D_HAIKU_FIRST_OP,
++	V3D_HAIKU_CREATE_BO,
++	V3D_HAIKU_MMAP_BO,
++	V3D_HAIKU_GET_BO_OFFSET,
++	V3D_HAIKU_WAIT_BO,
++	V3D_HAIKU_SUBMIT_CL,
++	V3D_HAIKU_SUBMIT_TFU,
++	V3D_HAIKU_SUBMIT_CSD,
++
++	// struct v3d_haiku_handle
++	V3D_HAIKU_CLOSE_BO,
++	V3D_HAIKU_SYNC_CREATE,
++	V3D_HAIKU_SYNC_DESTROY,
++
++	// struct v3d_haiku_sync
++	V3D_HAIKU_SYNC_WAIT,
++		// waits for the job a sync object stands for
++	V3D_HAIKU_SYNC_GET,
++		// returns that job's sequence number
++	V3D_HAIKU_SEQNO_WAIT,
++		// waits for a job by its sequence number
++	V3D_HAIKU_SYNC_RESET,
++		// back to "not signalled, no job"
++	V3D_HAIKU_SYNC_SIGNAL,
++		// signalled without a job
++	V3D_HAIKU_SYNC_TRANSFER,
++		// takes over the state of the sync object named in "seqno"
++	V3D_HAIKU_CPU_PREPARE,
++		// v3d_haiku_handle: wait for GPU ownership, then synchronize for CPU
++
++	V3D_HAIKU_IMPORT_BO,
++		// reserved: B_NOT_SUPPORTED (V3D_HAIKU_PARAM_IMPORT_BO answers 0)
++	V3D_HAIKU_CPU_PREPARE_RANGES,
++		// v3d_haiku_cpu_ranges: CPU_PREPARE for some bytes of a buffer only
++		// (V3D_HAIKU_PARAM_CACHEABLE_BO >= 2)
++};
++
++// Private capability and allocation flag. Cacheable buffers require
++// CPU_PREPARE before EVERY CPU access interval, including an already mapped
++// buffer. Submission transfers ownership back to the GPU. They must not be
++// used for persistent/coherent mappings or accessed while a job uses them.
++#define V3D_HAIKU_PARAM_CACHEABLE_BO	0x10000
++#define V3D_HAIKU_BO_CACHEABLE		0x80000000u
++// Capability version 2 permits a read-only CPU interval and offers
++// V3D_HAIKU_CPU_PREPARE_RANGES. A zero pad is read/write; CPU writes require
++// that mode before the first store.
++#define V3D_HAIKU_CPU_READ_ONLY		0x1
++
++// Capability of V3D_HAIKU_IMPORT_BO: always 0 (not supported).
++#define V3D_HAIKU_PARAM_IMPORT_BO	0x10001
++
++// Bytes of a buffer: "rows" rows of "bytes" bytes each, "stride" bytes from
++// one row's start to the next; 0 rows count as 1; "pad" must be 0.
++struct v3d_haiku_range {
++	uint64	offset;
++	uint32	bytes;
++	uint32	rows;
++	uint32	stride;
++	uint32	pad;
++};
++
++#define V3D_HAIKU_MAX_RANGES		1024
++
++/*	V3D_HAIKU_CPU_PREPARE_RANGES: CPU_PREPARE for the ranges only. Waits for
++	the buffer's last job and hands the ranges' cache lines to the CPU,
++	cleaned and invalidated, so a second call in the same interval loses
++	nothing; without V3D_HAIKU_CPU_READ_ONLY the next submission cleans what
++	was written. On an uncached buffer it only waits. */
++struct v3d_haiku_cpu_ranges {
++	uint32	handle;
++	uint32	flags;
++		// V3D_HAIKU_CPU_READ_ONLY
++	uint64	ranges;
++		// user address of "count" v3d_haiku_range
++	uint32	count;
++	uint32	pad;
++		// must be 0
++};
++
++// v3d_haiku_handle.pad of V3D_HAIKU_SYNC_CREATE: the sync object starts
++// without a job and not signalled (DRM's default; Vulkan relies on it).
++#define V3D_HAIKU_SYNC_UNSIGNALED		0x1
++// v3d_haiku_sync.pad of V3D_HAIKU_SYNC_WAIT: a sync object without a job is
++// waited for as well, instead of being an error.
++#define V3D_HAIKU_SYNC_WAIT_FOR_SUBMIT	0x1
++
++// As the handle of V3D_HAIKU_SEQNO_WAIT: "seqno" is a fence token, the low
++// 31 bits of the sequence number of a job submitted earlier, by any client:
++// tokens are meant to be passed between clients (a present path waits for
++// another client's rendering). Any other handle must be 0: "seqno" is then
++// the sequence number of one of the caller's own jobs (see SYNC_GET).
++#define V3D_HAIKU_TOKEN	0xffffffffu
++
++struct v3d_haiku_handle {
++	uint32	handle;
++	uint32	pad;
++};
++
++// Fields a request does not use must be 0 (pad: only the flags above).
++struct v3d_haiku_sync {
++	uint32	handle;
++	uint32	pad;
++	uint64	seqno;
++	int64	timeout_ns;
++		// relative; negative waits for good, 0 only asks
++};
++
++
++#endif	/* _V3D_HAIKU_H */
+diff --git a/include/haiku-libdrm/v3d_haiku_drm.h b/include/haiku-libdrm/v3d_haiku_drm.h
+new file mode 100644
+index 0000000..27e5eab
+--- /dev/null
++++ b/include/haiku-libdrm/v3d_haiku_drm.h
+@@ -0,0 +1,65 @@
++/*
++ * Copyright 2026, RenkuOS contributors.
++ * SPDX-License-Identifier: MIT
++ *
++ * The libdrm calls of Mesa's v3d driver, for RenkuOS's bcm2711_v3d render
++ * node (/dev/gpu/bcm2711_v3d, interface in v3d_haiku.h). xf86drm.h includes
++ * this for the v3d targets only (-DHAIKU_LIBDRM_V3D, from dep_v3d_haiku);
++ * src/broadcom/common/v3d_haiku_drm.c implements it.
++ *
++ * The node takes the drm_v3d_* structures unchanged, so drmIoctl() only
++ * swaps DRM's request numbers for the node's. Its sync objects are not
++ * DRM's: a sync object stands for one job, jobs of all clients run in the
++ * order they were submitted, and there are no sync files. So the sync file
++ * calls fail (ENOSYS); fences use the job's sequence number instead
++ * (v3d_haiku_last_job(), v3d_haiku_wait_job()).
++ */
++#ifndef HAIKU_LIBDRM_V3D_HAIKU_DRM_H
++#define HAIKU_LIBDRM_V3D_HAIKU_DRM_H
++
++#include <stdint.h>
++
++#include "drm-uapi/drm.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* The v3d requests (DRM_IOCTL_V3D_* and DRM_IOCTL_GEM_CLOSE); anything else
++ * (flink names, performance monitors, CPU jobs) fails with ENOSYS. A submit
++ * that the node refuses because too many jobs are in flight is retried once
++ * some of this client's jobs have finished. Returns 0, or -1 with errno set;
++ * a WAIT_BO timeout is ETIME, as on Linux. */
++int drmIoctl(int fd, unsigned long request, void *arg);
++
++/* As libdrm: 0, or -1 with errno set. */
++int drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle);
++int drmSyncobjDestroy(int fd, uint32_t handle);
++
++/* As libdrm: the timeout is absolute (CLOCK_MONOTONIC); returns 0, -ETIME
++ * on a timeout, or another -errno. Haiku's errno values are negative, so
++ * that is a positive number here: test for != 0 or == -ETIME, not < 0.
++ * More than one handle needs DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL. */
++int drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
++                   int64_t timeout_nsec, unsigned flags,
++                   uint32_t *first_signaled);
++
++/* There are no sync files: both fail with ENOSYS and return -1. */
++int drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd);
++int drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd);
++
++/* The sequence number of the job sync object "syncobj" stands for, 0 if it
++ * was signalled without a job. Returns 0, or -1 with errno set (EINVAL if
++ * it has no job yet). */
++int v3d_haiku_last_job(int fd, uint32_t syncobj, uint64_t *seqno);
++
++/* Waits for the job with sequence number "seqno", one of this client's
++ * (from v3d_haiku_last_job()) or an earlier one. A negative timeout waits
++ * for good, 0 only asks. Returns 0, or -1 with errno set (ETIMEDOUT). */
++int v3d_haiku_wait_job(int fd, uint64_t seqno, int64_t timeout_ns);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/include/haiku-libdrm/xf86drm.h b/include/haiku-libdrm/xf86drm.h
+index 599eeba..4441d7e 100644
+--- a/include/haiku-libdrm/xf86drm.h
++++ b/include/haiku-libdrm/xf86drm.h
+@@ -9,7 +9,8 @@
+  * capabilities, PRIME or syncobj ioctls. drmGetVersion() and
+  * drmFreeVersion() are implemented by the amdgpu Haiku back end
+  * (src/amd/common/haiku/), which recognises the render node; everything
+- * else is an inline "not supported" answer.
++ * else is an inline "not supported" answer. The v3d driver's targets get
++ * drmIoctl() and the sync object calls of v3d_haiku_drm.h instead.
+  */
+ #ifndef HAIKU_LIBDRM_XF86DRM_H
+ #define HAIKU_LIBDRM_XF86DRM_H
+@@ -89,6 +90,10 @@ typedef struct _drmDevice {
+ drmVersionPtr drmGetVersion(int fd);
+ void drmFreeVersion(drmVersionPtr version);
+ 
++#ifdef HAIKU_LIBDRM_V3D
++/* v3d on the bcm2711_v3d render node: drmIoctl() and the sync objects */
++#include "v3d_haiku_drm.h"
++#else
+ static inline int
+ drmIoctl(int fd, unsigned long request, void *arg)
+ {
+@@ -96,6 +101,7 @@ drmIoctl(int fd, unsigned long request, void *arg)
+ 	errno = ENOSYS;
+ 	return -1;
+ }
++#endif
+ 
+ static inline int
+ drmGetCap(int fd, uint64_t capability, uint64_t *value)
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 0ad16526230f4b475bdcbba38412d9c0999c7494 Mon Sep 17 00:00:00 2001
+From: DruSatori <dru@druware.com>
+Date: Thu, 24 Dec 2026 22:34:21 -0500
+Subject: [PATCH 13/15] v3d: back end for the RenkuOS bcm2711_v3d render node
+
+With -Dv3d-haiku=true, Mesa's v3d driver (V3D 4.2, Raspberry Pi 4) runs
+on RenkuOS's bcm2711_v3d render node (/dev/gpu/bcm2711_v3d) instead of
+Linux DRM. The node takes the drm_v3d_* structures unchanged.
+
+- src/broadcom/common/v3d_haiku_drm.c (declared in
+  include/haiku-libdrm/v3d_haiku_drm.h): drmIoctl() swaps DRM's request
+  numbers for the node's and passes each request's exact size;
+  GEM_CLOSE becomes CLOSE_BO. Flink names, PRIME, performance monitors
+  and CPU jobs fail with ENOSYS (the node answers 0 to their
+  capabilities). A submit the node refuses with B_WOULD_BLOCK (64 jobs
+  in flight per client, 256 in all) waits for some of the client's
+  jobs and is retried; when there is nothing of its own to wait for,
+  or the wait fails, it sleeps 1 ms first instead of spinning. A
+  WAIT_BO timeout is ETIME, as on Linux. A wait that a signal
+  interrupts restarts with the time it has left.
+- Sync objects: DRM's start unsignalled, the node's signalled, so
+  drmSyncobjCreate() asks for unsignalled unless SIGNALED is given;
+  waits turn DRM's absolute timeout into the node's relative one.
+  There are no sync files: a fence keeps its job's sequence number and
+  waits for that job, native fence fds aren't offered, and
+  fence_server_sync() does nothing, since the node runs the jobs of all
+  clients in the order they were submitted.
+- v3d_bufmgr.c: the node maps a buffer itself (MMAP_BO returns the
+  address); unmapping is delete_area().
+- v3d_disk_cache.c: without dl_iterate_phdr() there is no build ID for
+  the shader cache key; use the driver file's identity, as llvmpipe
+  does.
+- The renderonly helpers v3d refers to are stubs: renderonly.c needs
+  libdrm, and there is no KMS node to scan out through.
+
+dep_v3d_haiku puts include/haiku-libdrm on the v3d targets' include
+paths with -DHAIKU_LIBDRM_V3D. The option is off by default, and
+nothing changes without it.
+
+This is air/OS's v3d patch for the Raspberry Pi 4, adapted to Mesa
+26.3.1 and to the RenkuOS node: its device path and exact request
+sizes, the sync object default, fences by sequence number instead of
+tokens, no buffer import, and the job limits.
+
+Ported-from: airos-works/haiku master@f9f3d31432 tools/rpi4/mesa/mesa-haiku-v3d.patch, tools/rpi4/mesa/mesa-haiku-shader-cache.patch
+Ported-from-license: MIT
+Assisted-by: Claude Opus 5.5
+Signed-off-by: DruSatori <dru@druware.com>
+---
+ meson.build                                 |  17 ++
+ meson.options                               |   7 +
+ src/broadcom/common/v3d_haiku_drm.c         | 249 ++++++++++++++++++++
+ src/broadcom/meson.build                    |   6 +-
+ src/broadcom/perfcntrs/meson.build          |   4 +-
+ src/gallium/drivers/v3d/meson.build         |   4 +-
+ src/gallium/drivers/v3d/v3d_bufmgr.c        |  15 ++
+ src/gallium/drivers/v3d/v3d_context.c       |  13 +-
+ src/gallium/drivers/v3d/v3d_context.h       |   3 +
+ src/gallium/drivers/v3d/v3d_disk_cache.c    |  16 ++
+ src/gallium/drivers/v3d/v3d_fence.c         |  39 ++-
+ src/gallium/drivers/v3d/v3d_screen.c        |   5 +
+ src/gallium/winsys/v3d/drm/meson.build      |   2 +-
+ src/gallium/winsys/v3d/drm/v3d_drm_winsys.c |  27 +++
+ 14 files changed, 399 insertions(+), 8 deletions(-)
+ create mode 100644 src/broadcom/common/v3d_haiku_drm.c
+
+diff --git a/meson.build b/meson.build
+index af8ad22..8fd52cd 100644
+--- a/meson.build
++++ b/meson.build
+@@ -219,6 +219,15 @@ if with_amdgpu_haiku
+   endif
+   pre_args += '-DHAVE_AMDGPU_HAIKU'
+ endif
++# RenkuOS: v3d on the bcm2711_v3d render node of the Raspberry Pi 4 instead
++# of Linux DRM; include/haiku-libdrm stands in for libdrm (dep_v3d_haiku).
++with_v3d_haiku = get_option('v3d-haiku')
++if with_v3d_haiku
++  if host_machine.system() != 'haiku'
++    error('v3d-haiku is only for Haiku hosts.')
++  endif
++  pre_args += '-DHAVE_V3D_HAIKU'
++endif
+ with_panfrost_vdrm = get_option('panfrost-virtio')
+ 
+ with_gallium_radeonsi = gallium_drivers.contains('radeonsi')
+@@ -825,6 +834,14 @@ else
+   # dependencies (such as vk-runtime) linking to it
+   dep_libdrm = null_dep
+ endif
++# The v3d targets' stand-in for libdrm (v3d_haiku_drm.h), see v3d-haiku.
++dep_v3d_haiku = null_dep
++if with_v3d_haiku
++  dep_v3d_haiku = declare_dependency(
++    compile_args : '-DHAIKU_LIBDRM_V3D',
++    include_directories : include_directories('include/haiku-libdrm'),
++  )
++endif
+ if dep_libdrm.found()
+   pre_args += '-DHAVE_LIBDRM'
+   if with_dri_platform == 'drm' and with_dri
+diff --git a/meson.options b/meson.options
+index 4df4d87..56e32db 100644
+--- a/meson.options
++++ b/meson.options
+@@ -227,6 +227,13 @@ option(
+   description : 'radeonsi on the RenkuOS radeon_hd render node (Haiku only)',
+ )
+ 
++option(
++  'v3d-haiku',
++  type : 'boolean',
++  value : false,
++  description : 'v3d on the RenkuOS bcm2711_v3d render node (Haiku only)',
++)
++
+ option(
+   'panfrost-virtio',
+   type : 'boolean',
+diff --git a/src/broadcom/common/v3d_haiku_drm.c b/src/broadcom/common/v3d_haiku_drm.c
+new file mode 100644
+index 0000000..3f56519
+--- /dev/null
++++ b/src/broadcom/common/v3d_haiku_drm.c
+@@ -0,0 +1,249 @@
++/*
++ * Copyright 2026, air/OS. All rights reserved.
++ * Copyright 2026, RenkuOS contributors.
++ * SPDX-License-Identifier: MIT
++ *
++ * v3d's libdrm calls on RenkuOS's bcm2711_v3d render node; see
++ * include/haiku-libdrm/v3d_haiku_drm.h and v3d_haiku.h.
++ *
++ * Ported-from: airos-works/haiku master@f9f3d31432 tools/rpi4/mesa/mesa-haiku-v3d.patch
++ * (include/xf86drm.h)
++ * Ported-from-license: MIT
++ */
++
++#include <errno.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <sys/ioctl.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <xf86drm.h>
++
++#include "drm-uapi/v3d_drm.h"
++#include "v3d_haiku.h"
++
++/* Every request carries the exact size of its structure: the node checks it. */
++static int
++v3d_haiku_request(int fd, uint32_t op, void *arg, size_t length)
++{
++   int ret;
++   do {
++      ret = ioctl(fd, op, arg, length);
++   } while (ret == -1 && errno == EINTR);
++   return ret == 0 ? 0 : -1;
++}
++
++static int64_t
++v3d_haiku_now(void)
++{
++   struct timespec now;
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   return (int64_t)now.tv_sec * 1000000000ll + now.tv_nsec;
++}
++
++/* A wait request whose relative timeout is *timeout_ns (negative: for
++ * good). The node starts the timeout again when a signal restarts the
++ * request, so a finite one is first cut by the time waited already. */
++static int
++v3d_haiku_wait_request(int fd, uint32_t op, void *arg, size_t length,
++                       int64_t *timeout_ns)
++{
++   const int64_t timeout = *timeout_ns;
++   const int64_t start = v3d_haiku_now();
++   while (ioctl(fd, op, arg, length) != 0) {
++      if (errno != EINTR)
++         return -1;
++      if (timeout > 0) {
++         int64_t waited = v3d_haiku_now() - start;
++         *timeout_ns = waited < timeout ? timeout - waited : 0;
++      }
++   }
++   return 0;
++}
++
++int
++v3d_haiku_last_job(int fd, uint32_t syncobj, uint64_t *seqno)
++{
++   struct v3d_haiku_sync request = { .handle = syncobj };
++   if (v3d_haiku_request(fd, V3D_HAIKU_SYNC_GET, &request,
++                         sizeof(request)) != 0)
++      return -1;
++   *seqno = request.seqno;
++   return 0;
++}
++
++int
++v3d_haiku_wait_job(int fd, uint64_t seqno, int64_t timeout_ns)
++{
++   /* handle 0: one of the caller's own jobs, or an earlier one */
++   struct v3d_haiku_sync request = {
++      .seqno = seqno,
++      .timeout_ns = timeout_ns,
++   };
++   return v3d_haiku_wait_request(fd, V3D_HAIKU_SEQNO_WAIT, &request,
++                                 sizeof(request), &request.timeout_ns);
++}
++
++/* The node refused a job: this client has 64 jobs queued or running, or all
++ * clients together 256. Waits until some of this client's jobs are done.
++ * "out_sync" is the sync object the job would have signalled, which stands
++ * for this client's (context's) last job. */
++static void
++v3d_haiku_throttle(int fd, uint32_t out_sync)
++{
++   uint64_t last;
++   if (out_sync != 0 && v3d_haiku_last_job(fd, out_sync, &last) == 0
++       && last > 0) {
++      /* Jobs complete in order. When this context has the client's 64
++       * jobs, the job 32 before its last is no newer than the 32nd of
++       * them: once that is done, 32 slots are free. Otherwise this may
++       * free fewer, or none, and the caller just asks again. */
++      uint64_t target = last > 32 ? last - 32 : last;
++      if (v3d_haiku_wait_job(fd, target, 0) != 0
++          && v3d_haiku_wait_job(fd, target, -1) == 0)
++         return;
++   }
++
++   /* Nothing of ours to wait for (other clients have the jobs), or the
++    * wait failed: back off rather than retry the submit at once. */
++   usleep(1000);
++}
++
++static int
++v3d_haiku_submit(int fd, uint32_t op, void *arg, size_t length,
++                 uint32_t out_sync)
++{
++   while (v3d_haiku_request(fd, op, arg, length) != 0) {
++      if (errno != EAGAIN)
++         return -1;
++      v3d_haiku_throttle(fd, out_sync);
++   }
++   return 0;
++}
++
++int
++drmIoctl(int fd, unsigned long request, void *arg)
++{
++   switch (request) {
++   case DRM_IOCTL_V3D_GET_PARAM:
++      return v3d_haiku_request(fd, V3D_HAIKU_GET_PARAM, arg,
++                               sizeof(struct drm_v3d_get_param));
++   case DRM_IOCTL_V3D_CREATE_BO:
++      return v3d_haiku_request(fd, V3D_HAIKU_CREATE_BO, arg,
++                               sizeof(struct drm_v3d_create_bo));
++   case DRM_IOCTL_V3D_MMAP_BO:
++      /* maps the buffer into this team; "offset" returns its address */
++      return v3d_haiku_request(fd, V3D_HAIKU_MMAP_BO, arg,
++                               sizeof(struct drm_v3d_mmap_bo));
++   case DRM_IOCTL_V3D_GET_BO_OFFSET:
++      return v3d_haiku_request(fd, V3D_HAIKU_GET_BO_OFFSET, arg,
++                               sizeof(struct drm_v3d_get_bo_offset));
++   case DRM_IOCTL_V3D_WAIT_BO: {
++      /* timeout_ns is unsigned; above INT64_MAX the node waits for good */
++      struct drm_v3d_wait_bo *wait = (struct drm_v3d_wait_bo *)arg;
++      if (v3d_haiku_wait_request(fd, V3D_HAIKU_WAIT_BO, wait, sizeof(*wait),
++                                 (int64_t *)&wait->timeout_ns) == 0)
++         return 0;
++      if (errno == ETIMEDOUT)
++         errno = ETIME;
++      return -1;
++   }
++   case DRM_IOCTL_V3D_SUBMIT_CL:
++      return v3d_haiku_submit(fd, V3D_HAIKU_SUBMIT_CL, arg,
++                              sizeof(struct drm_v3d_submit_cl),
++                              ((struct drm_v3d_submit_cl *)arg)->out_sync);
++   case DRM_IOCTL_V3D_SUBMIT_TFU:
++      return v3d_haiku_submit(fd, V3D_HAIKU_SUBMIT_TFU, arg,
++                              sizeof(struct drm_v3d_submit_tfu),
++                              ((struct drm_v3d_submit_tfu *)arg)->out_sync);
++   case DRM_IOCTL_V3D_SUBMIT_CSD:
++      return v3d_haiku_submit(fd, V3D_HAIKU_SUBMIT_CSD, arg,
++                              sizeof(struct drm_v3d_submit_csd),
++                              ((struct drm_v3d_submit_csd *)arg)->out_sync);
++   case DRM_IOCTL_GEM_CLOSE: {
++      struct v3d_haiku_handle close = {
++         .handle = ((struct drm_gem_close *)arg)->handle,
++      };
++      return v3d_haiku_request(fd, V3D_HAIKU_CLOSE_BO, &close,
++                               sizeof(close));
++   }
++   default:
++      errno = ENOSYS;
++      return -1;
++   }
++}
++
++int
++drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
++{
++   /* DRM's sync objects start unsignalled, the node's signalled */
++   struct v3d_haiku_handle request = {
++      .pad = (flags & DRM_SYNCOBJ_CREATE_SIGNALED) != 0
++         ? 0 : V3D_HAIKU_SYNC_UNSIGNALED,
++   };
++   if (v3d_haiku_request(fd, V3D_HAIKU_SYNC_CREATE, &request,
++                         sizeof(request)) != 0)
++      return -1;
++   *handle = request.handle;
++   return 0;
++}
++
++int
++drmSyncobjDestroy(int fd, uint32_t handle)
++{
++   struct v3d_haiku_handle request = { .handle = handle };
++   return v3d_haiku_request(fd, V3D_HAIKU_SYNC_DESTROY, &request,
++                            sizeof(request));
++}
++
++int
++drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
++               int64_t timeout_nsec, unsigned flags,
++               uint32_t *first_signaled)
++{
++   if (num_handles > 1 && (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) == 0)
++      return -EINVAL;
++
++   for (unsigned i = 0; i < num_handles; i++) {
++      struct v3d_haiku_sync request = {
++         .handle = handles[i],
++         .pad = (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT) != 0
++            ? V3D_HAIKU_SYNC_WAIT_FOR_SUBMIT : 0,
++      };
++      /* the node's timeout is relative */
++      if (timeout_nsec == INT64_MAX) {
++         request.timeout_ns = -1;
++      } else {
++         int64_t now = v3d_haiku_now();
++         request.timeout_ns = timeout_nsec > now ? timeout_nsec - now : 0;
++      }
++      if (v3d_haiku_wait_request(fd, V3D_HAIKU_SYNC_WAIT, &request,
++                                 sizeof(request), &request.timeout_ns) != 0)
++         return errno == ETIMEDOUT ? -ETIME : -errno;
++   }
++
++   if (first_signaled != NULL)
++      *first_signaled = 0;
++   return 0;
++}
++
++int
++drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd)
++{
++   (void)fd;
++   (void)handle;
++   (void)sync_file_fd;
++   errno = ENOSYS;
++   return -1;
++}
++
++int
++drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd)
++{
++   (void)fd;
++   (void)handle;
++   (void)sync_file_fd;
++   errno = ENOSYS;
++   return -1;
++}
+diff --git a/src/broadcom/meson.build b/src/broadcom/meson.build
+index 91edaef..e052ec4 100644
+--- a/src/broadcom/meson.build
++++ b/src/broadcom/meson.build
+@@ -66,7 +66,11 @@ v3d_common_files = files(
+   'common/v3d_util.c',
+ )
+ 
+-libbroadcom_v3d_deps = [dep_valgrind, dep_thread, idep_mesautil, dep_libdrm]
++libbroadcom_v3d_deps = [dep_valgrind, dep_thread, idep_mesautil, dep_libdrm, dep_v3d_haiku]
++
++if with_v3d_haiku
++  v3d_common_files += files('common/v3d_haiku_drm.c')
++endif
+ 
+ if with_perfetto
+   v3d_common_files += files('common/v3d_utrace_perfetto.cc')
+diff --git a/src/broadcom/perfcntrs/meson.build b/src/broadcom/perfcntrs/meson.build
+index 497e9e6..7605e04 100644
+--- a/src/broadcom/perfcntrs/meson.build
++++ b/src/broadcom/perfcntrs/meson.build
+@@ -19,7 +19,7 @@ foreach ver : v3d_versions
+     ],
+     c_args : [v3d_simulator_arg, '-DV3D_VERSION=' + ver],
+     gnu_symbol_visibility: 'hidden',
+-    dependencies : [dep_v3d_hw, dep_libdrm, dep_valgrind, idep_mesautil],
++    dependencies : [dep_v3d_hw, dep_libdrm, dep_v3d_haiku, dep_valgrind, idep_mesautil],
+ )
+ endforeach
+ 
+@@ -29,7 +29,7 @@ libbroadcom_perfcntrs = static_library(
+   include_directories : [inc_src, inc_include, inc_broadcom],
+   c_args : [no_override_init_args],
+   gnu_symbol_visibility : 'hidden',
+-  dependencies : [dep_v3d_hw, dep_libdrm, dep_valgrind, idep_mesautil],
++  dependencies : [dep_v3d_hw, dep_libdrm, dep_v3d_haiku, dep_valgrind, idep_mesautil],
+   link_with : [per_version_libs],
+   build_by_default : false,
+ )
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index d228bdd..d7d03de 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -50,7 +50,7 @@ foreach ver : v3d_versions
+     ],
+     c_args : [v3d_args, '-DV3D_VERSION=' + ver],
+     gnu_symbol_visibility : 'hidden',
+-    dependencies : [dep_v3d_hw, dep_libdrm, dep_valgrind, idep_nir_headers, idep_mesautil],
++    dependencies : [dep_v3d_hw, dep_libdrm, dep_v3d_haiku, dep_valgrind, idep_nir_headers, idep_mesautil],
+ )
+ 
+ endforeach
+@@ -69,7 +69,7 @@ libv3d = static_library(
+   cpp_args : [v3d_args],
+   gnu_symbol_visibility : 'hidden',
+   dependencies : [
+-    dep_v3d_hw, dep_libdrm, dep_valgrind,
++    dep_v3d_hw, dep_libdrm, dep_v3d_haiku, dep_valgrind,
+     idep_nir_headers, idep_mesautil,
+   ],
+   link_with: [per_version_libs],
+diff --git a/src/gallium/drivers/v3d/v3d_bufmgr.c b/src/gallium/drivers/v3d/v3d_bufmgr.c
+index e82fd06..1e53141 100644
+--- a/src/gallium/drivers/v3d/v3d_bufmgr.c
++++ b/src/gallium/drivers/v3d/v3d_bufmgr.c
+@@ -26,7 +26,11 @@
+ #include <sys/mman.h>
+ #include <fcntl.h>
+ #include <xf86drm.h>
++#ifdef HAVE_V3D_HAIKU
++#include <OS.h>
++#else
+ #include <xf86drmMode.h>
++#endif
+ 
+ #include "util/perf/cpu_trace.h"
+ #include "util/u_hash_table.h"
+@@ -203,7 +207,12 @@ v3d_bo_free(struct v3d_bo *bo)
+                 } else
+ #endif
+                 {
++#ifdef HAVE_V3D_HAIKU
++                        /* the node's clone of the buffer in this team */
++                        delete_area(area_for(bo->map));
++#else
+                         munmap(bo->map, bo->size);
++#endif
+                         VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
+                 }
+         }
+@@ -515,9 +524,15 @@ v3d_bo_map_unsynchronized(struct v3d_bo *bo)
+                 abort();
+         }
+ 
++#ifdef HAVE_V3D_HAIKU
++        /* The node has mapped the buffer: "offset" is its address. */
++        bo->map = (void *)(uintptr_t)offset;
++        if (bo->map == NULL) {
++#else
+         bo->map = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                        bo->screen->fd, offset);
+         if (bo->map == MAP_FAILED) {
++#endif
+                 mesa_loge("mmap of bo %d (offset 0x%016llx, size %d) failed",
+                           bo->handle, (long long)offset, bo->size);
+                 abort();
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index d639c68..8c5c7dd 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -61,6 +61,16 @@ v3d_pipe_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
+         v3d_flush(pctx);
+ 
+         if (fence) {
++#ifdef HAVE_V3D_HAIKU
++                /* No sync files: the fence waits for the context's last
++                 * job by its number.
++                 */
++                struct v3d_fence *f = v3d_fence_create_last_job(v3d);
++                if (f == NULL) {
++                        *fence = NULL;
++                        return;
++                }
++#else
+                 int fd = -1;
+                 /* Snapshot the last V3D rendering's out fence.  We'd rather
+                  * have another syncobj instead of a sync file, but this is all
+@@ -74,8 +84,9 @@ v3d_pipe_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
+                         return;
+                 }
+ 
+-                struct pipe_screen *screen = pctx->screen;
+                 struct v3d_fence *f = v3d_fence_create(v3d, fd);
++#endif
++                struct pipe_screen *screen = pctx->screen;
+                 screen->fence_reference(screen, fence, NULL);
+                 *fence = (struct pipe_fence_handle *)f;
+         }
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 272ab92..f4f23cb 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -887,6 +887,9 @@ void
+ v3d_fence_unreference(struct v3d_fence **fence);
+ 
+ struct v3d_fence *v3d_fence_create(struct v3d_context *v3d, int fd);
++#ifdef HAVE_V3D_HAIKU
++struct v3d_fence *v3d_fence_create_last_job(struct v3d_context *v3d);
++#endif
+ 
+ bool v3d_fence_wait(struct v3d_screen *screen,
+                     struct v3d_fence *fence,
+diff --git a/src/gallium/drivers/v3d/v3d_disk_cache.c b/src/gallium/drivers/v3d/v3d_disk_cache.c
+index 83a29ce..780c3f5 100644
+--- a/src/gallium/drivers/v3d/v3d_disk_cache.c
++++ b/src/gallium/drivers/v3d/v3d_disk_cache.c
+@@ -29,6 +29,7 @@
+ #include "v3d_screen.h"
+ 
+ #include "util/blob.h"
++#include "util/hex.h"
+ #include "util/u_upload_mgr.h"
+ 
+ #ifdef ENABLE_SHADER_CACHE
+@@ -52,6 +53,7 @@ v3d_key_size(mesa_shader_stage stage)
+ 
+ void v3d_disk_cache_init(struct v3d_screen *screen)
+ {
++#if HAVE_BUILD_ID
+         const struct build_id_note *note =
+                 build_id_find_nhdr_for_addr(v3d_disk_cache_init);
+         assert(note && build_id_length(note) == BUILD_ID_EXPECTED_HASH_LENGTH);
+@@ -61,6 +63,20 @@ void v3d_disk_cache_init(struct v3d_screen *screen)
+ 
+         char timestamp[BLAKE3_HEX_LEN];
+         _mesa_sha1_format(timestamp, id_sha1);
++#else
++        /* No build ID to read (Haiku has dladdr(), but not
++         * dl_iterate_phdr()): identify the driver by its file, as
++         * llvmpipe does.
++         */
++        blake3_hasher ctx;
++        unsigned char blake3[BLAKE3_KEY_LEN];
++        char timestamp[BLAKE3_HEX_LEN];
++        _mesa_blake3_init(&ctx);
++        if (!disk_cache_get_function_identifier(v3d_disk_cache_init, &ctx))
++                return;
++        _mesa_blake3_final(&ctx, blake3);
++        mesa_bytes_to_hex(timestamp, blake3, BLAKE3_KEY_LEN);
++#endif
+ 
+         screen->disk_cache =
+                 disk_cache_create(v3d_screen_get_name((struct pipe_screen *) screen),
+diff --git a/src/gallium/drivers/v3d/v3d_fence.c b/src/gallium/drivers/v3d/v3d_fence.c
+index 0d5ee83..16e8642 100644
+--- a/src/gallium/drivers/v3d/v3d_fence.c
++++ b/src/gallium/drivers/v3d/v3d_fence.c
+@@ -46,6 +46,10 @@
+ struct v3d_fence {
+         struct pipe_reference reference;
+         int fd;
++#ifdef HAVE_V3D_HAIKU
++        /* RenkuOS: no sync file (fd is -1), the number of the job */
++        uint64_t seqno;
++#endif
+ };
+ 
+ static void
+@@ -59,7 +63,8 @@ v3d_fence_reference(struct pipe_screen *pscreen,
+ 
+         if (pipe_reference(old ? &old->reference : NULL,
+                            f ? &f->reference : NULL)) {
+-                close(old->fd);
++                if (old->fd >= 0)
++                        close(old->fd);
+                 free(old);
+         }
+         *p = f;
+@@ -86,6 +91,12 @@ v3d_fence_wait(struct v3d_screen *screen,
+ 
+         MESA_TRACE_FUNC();
+ 
++#ifdef HAVE_V3D_HAIKU
++        (void)syncobj;
++        ret = v3d_haiku_wait_job(screen->fd, fence->seqno,
++                                 timeout_ns > INT64_MAX ? -1 : timeout_ns);
++        return ret == 0;
++#else
+         ret = drmSyncobjCreate(screen->fd, 0, &syncobj);
+         if (ret) {
+                 mesa_loge("Failed to create syncobj to wait on: %d", ret);
+@@ -107,6 +118,7 @@ v3d_fence_wait(struct v3d_screen *screen,
+         drmSyncobjDestroy(screen->fd, syncobj);
+ 
+         return ret >= 0;
++#endif
+ }
+ 
+ static bool
+@@ -134,6 +146,23 @@ v3d_fence_create(struct v3d_context *v3d, int fd)
+         return f;
+ }
+ 
++#ifdef HAVE_V3D_HAIKU
++struct v3d_fence *
++v3d_fence_create_last_job(struct v3d_context *v3d)
++{
++        uint64_t seqno;
++        if (v3d_haiku_last_job(v3d->fd, v3d->out_sync, &seqno) != 0) {
++                mesa_loge("Failed to get the last job: %s", strerror(errno));
++                return NULL;
++        }
++
++        struct v3d_fence *f = v3d_fence_create(v3d, -1);
++        if (f)
++                f->seqno = seqno;
++        return f;
++}
++#endif
++
+ static void
+ v3d_fence_create_fd(struct pipe_context *pctx, struct pipe_fence_handle **pf,
+                     int fd, enum pipe_fd_type type)
+@@ -156,7 +185,15 @@ v3d_fence_server_sync(struct pipe_context *pctx,
+ 
+         MESA_TRACE_FUNC();
+ 
++#ifdef HAVE_V3D_HAIKU
++        /* The node runs the jobs of all clients in the order they were
++         * submitted: later jobs wait for the fence's job anyway.
++         */
++        (void)v3d;
++        (void)fence;
++#else
+         sync_accumulate("v3d", &v3d->in_fence_fd, fence->fd);
++#endif
+ }
+ 
+ static int
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 849a820..5842a87 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -366,7 +366,12 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+ 
+         caps->image_store_formatted = false;
+ 
++#ifdef HAVE_V3D_HAIKU
++        /* RenkuOS's render node has no sync files: fences are job numbers */
++        caps->native_fence_fd = false;
++#else
+         caps->native_fence_fd = true;
++#endif
+ 
+         caps->clip_planes = 0;
+         caps->depth_clip_disable = screen->devinfo.ver >= 71;
+diff --git a/src/gallium/winsys/v3d/drm/meson.build b/src/gallium/winsys/v3d/drm/meson.build
+index 6c62782..ff60571 100644
+--- a/src/gallium/winsys/v3d/drm/meson.build
++++ b/src/gallium/winsys/v3d/drm/meson.build
+@@ -9,5 +9,5 @@ libv3dwinsys = static_library(
+     inc_gallium, inc_gallium_aux, inc_gallium_drivers,
+   ],
+   gnu_symbol_visibility : 'hidden',
+-  dependencies : idep_mesautil,
++  dependencies : [idep_mesautil, dep_v3d_haiku],
+ )
+diff --git a/src/gallium/winsys/v3d/drm/v3d_drm_winsys.c b/src/gallium/winsys/v3d/drm/v3d_drm_winsys.c
+index 0386cde..bdf5853 100644
+--- a/src/gallium/winsys/v3d/drm/v3d_drm_winsys.c
++++ b/src/gallium/winsys/v3d/drm/v3d_drm_winsys.c
+@@ -45,3 +45,30 @@ v3d_drm_screen_create_renderonly(int fd, struct renderonly *ro,
+    return u_pipe_screen_lookup_or_create(fd, config,
+                                          ro, v3d_screen_create);
+ }
++
++#ifdef HAVE_V3D_HAIKU
++#include "renderonly/renderonly.h"
++
++/* RenkuOS has no KMS device to scan out through. v3d calls these only with
++ * a renderonly object, which a screen on the bcm2711_v3d render node never
++ * has; renderonly.c, which has them, is built only with libdrm.
++ */
++void
++renderonly_scanout_destroy(struct renderonly_scanout *scanout,
++                           struct renderonly *ro)
++{
++   (void)scanout;
++   (void)ro;
++}
++
++struct renderonly_scanout *
++renderonly_create_gpu_import_for_resource(struct pipe_resource *rsc,
++                                          struct renderonly *ro,
++                                          struct winsys_handle *out_handle)
++{
++   (void)rsc;
++   (void)ro;
++   (void)out_handle;
++   return NULL;
++}
++#endif
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 2f7051d5775405f3f2c576e44b11c23c7a37e0cd Mon Sep 17 00:00:00 2001
+From: DruSatori <dru@druware.com>
+Date: Thu, 24 Dec 2026 22:34:21 -0500
+Subject: [PATCH 14/15] egl/haiku: draw with v3d when there is a bcm2711_v3d
+ render node
+
+On a Raspberry Pi 4 with RenkuOS's bcm2711_v3d driver, the Haiku EGL
+driver opens /dev/gpu/bcm2711_v3d and creates a v3d screen on it, as it
+does for radeonsi on radeon_hd; without the node it renders in software
+as before. RENKU_V3D=0 forces software. The node is tried after
+radeonsi, and only when no screen was made yet, so a build with both
+back ends cannot lose a screen. Frames reach the window by the copy
+that radeonsi uses: v3d has no flush_frontbuffer either.
+
+The visual's depth-stencil format is now one the screen supports. V3D
+has S8_UINT_Z24_UNORM but not Z24_UNORM_S8_UINT; both have the 24 bits
+of depth and 8 of stencil the EGL config promises. air/OS found that
+with the unsupported one the depth store went out with a colour format
+and hung the core. Screens that have Z24_UNORM_S8_UINT (llvmpipe,
+softpipe, radeonsi) keep it, and so does a visual without depth and
+stencil.
+
+Assisted-by: Claude Opus 5.5
+Signed-off-by: DruSatori <dru@druware.com>
+---
+ src/egl/drivers/haiku/egl_haiku.cpp | 33 ++++++++++++--
+ src/egl/drivers/haiku/haiku_v3d.c   | 70 +++++++++++++++++++++++++++++
+ src/egl/drivers/haiku/haiku_v3d.h   | 22 +++++++++
+ src/egl/meson.build                 |  6 +++
+ 4 files changed, 128 insertions(+), 3 deletions(-)
+ create mode 100644 src/egl/drivers/haiku/haiku_v3d.c
+ create mode 100644 src/egl/drivers/haiku/haiku_v3d.h
+
+diff --git a/src/egl/drivers/haiku/egl_haiku.cpp b/src/egl/drivers/haiku/egl_haiku.cpp
+index d28c630..6cf0953 100644
+--- a/src/egl/drivers/haiku/egl_haiku.cpp
++++ b/src/egl/drivers/haiku/egl_haiku.cpp
+@@ -65,6 +65,9 @@ extern "C" {
+ #ifdef HAVE_AMDGPU_HAIKU
+ #include "haiku_radeonsi.h"
+ #endif
++#ifdef HAVE_V3D_HAIKU
++#include "haiku_v3d.h"
++#endif
+ }
+ 
+ #if MESA_DEBUG
+@@ -93,6 +96,24 @@ struct haiku_egl_config {
+    _EGLConfig base;
+ };
+ 
++// HAIKU_VISUAL with a depth-stencil format the display's screen can render
++// to. V3D has S8_UINT_Z24_UNORM but not Z24_UNORM_S8_UINT; both have 24
++// bits of depth and 8 of stencil, as the config says.
++static void
++haiku_get_visual(_EGLDisplay *disp, struct st_visual *visual)
++{
++   hgl_get_st_visual(visual, HAIKU_VISUAL);
++
++   struct haiku_egl_display *hgl_dpy = (struct haiku_egl_display *)disp->DriverData;
++   struct pipe_screen *screen = hgl_dpy->disp->fscreen->screen;
++   if (visual->depth_stencil_format != PIPE_FORMAT_NONE &&
++       !screen->is_format_supported(screen, visual->depth_stencil_format,
++                                    PIPE_TEXTURE_2D, 0, 0, PIPE_BIND_DEPTH_STENCIL)
++       && screen->is_format_supported(screen, PIPE_FORMAT_S8_UINT_Z24_UNORM,
++                                      PIPE_TEXTURE_2D, 0, 0, PIPE_BIND_DEPTH_STENCIL))
++      visual->depth_stencil_format = PIPE_FORMAT_S8_UINT_Z24_UNORM;
++}
++
+ struct haiku_egl_context {
+    _EGLContext base;
+    struct hgl_context *ctx;
+@@ -463,7 +484,7 @@ haiku_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
+    }
+ 
+    struct st_visual visual;
+-   hgl_get_st_visual(&visual, HAIKU_VISUAL);
++   haiku_get_visual(disp, &visual);
+ 
+    wgl_surf->fb =
+       hgl_create_st_framebuffer(hgl_dpy->disp, &visual, native_window);
+@@ -508,7 +529,7 @@ haiku_create_pbuffer_surface(_EGLDisplay *disp, _EGLConfig *conf,
+    }
+ 
+    struct st_visual visual;
+-   hgl_get_st_visual(&visual, HAIKU_VISUAL);
++   haiku_get_visual(disp, &visual);
+ 
+    wgl_surf->fb = hgl_create_st_framebuffer(hgl_dpy->disp, &visual, NULL);
+    if (!wgl_surf->fb) {
+@@ -735,6 +756,12 @@ haiku_initialize_impl(_EGLDisplay *disp, void *platformDisplay)
+     * or with RENKU_RADEONSI=0. */
+    if (debug_get_bool_option("RENKU_RADEONSI", true))
+       screen = haiku_radeonsi_screen_create();
++#endif
++#ifdef HAVE_V3D_HAIKU
++   /* The Raspberry Pi 4's GPU when there is a bcm2711_v3d render node;
++    * software otherwise, or with RENKU_V3D=0. */
++   if (!screen && debug_get_bool_option("RENKU_V3D", true))
++      screen = haiku_v3d_screen_create();
+ #endif
+    if (!screen) {
+       struct sw_winsys *winsys = hgl_create_sw_winsys();
+@@ -835,7 +862,7 @@ static bool
+ haiku_context_attribs(const _EGLContext *ctx, struct st_context_attribs *attribs)
+ {
+    memset(attribs, 0, sizeof(*attribs));
+-   hgl_get_st_visual(&attribs->visual, HAIKU_VISUAL);
++   haiku_get_visual(ctx->Resource.Display, &attribs->visual);
+    attribs->major = ctx->ClientMajorVersion;
+    attribs->minor = ctx->ClientMinorVersion;
+ 
+diff --git a/src/egl/drivers/haiku/haiku_v3d.c b/src/egl/drivers/haiku/haiku_v3d.c
+new file mode 100644
+index 0000000..e56258b
+--- /dev/null
++++ b/src/egl/drivers/haiku/haiku_v3d.c
+@@ -0,0 +1,70 @@
++/*
++ * Copyright 2026, RenkuOS contributors.
++ * SPDX-License-Identifier: MIT
++ *
++ * v3d screen for the Haiku EGL driver on RenkuOS's bcm2711_v3d render node
++ * (Raspberry Pi 4, -Dv3d-haiku=true), as haiku_radeonsi.c does for
++ * radeon_hd: open the node, set up the driconf options and create the
++ * screen.
++ */
++
++#include "haiku_v3d.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "pipe/p_screen.h"
++#include "util/driconf.h"
++#include "util/macros.h"
++#include "util/xmlconfig.h"
++#include "v3d/drm/v3d_drm_public.h"
++
++#include "v3d_haiku.h"
++
++static const driOptionDescription haiku_v3d_driconf[] = {
++#include "pipe-loader/driinfo_gallium.h"
++#include "v3d/driinfo_v3d.h"
++};
++
++static driOptionCache haiku_v3d_option_info;
++static driOptionCache haiku_v3d_option_cache;
++
++struct pipe_screen *
++haiku_v3d_screen_create(void)
++{
++   int fd = open(V3D_HAIKU_DEVICE_PATH, O_RDWR | O_CLOEXEC);
++   if (fd < 0) {
++      /* Not a Raspberry Pi 4 (or no driver) is the usual case: stay quiet
++       * about it. */
++      if (errno != ENOENT)
++         fprintf(stderr,
++                 "egl/haiku: can't open the bcm2711_v3d render node (%s), "
++                 "using software\n", strerror(errno));
++      return NULL;
++   }
++
++   if (!haiku_v3d_option_info.info) {
++      driParseOptionInfo(&haiku_v3d_option_info, haiku_v3d_driconf,
++                         ARRAY_SIZE(haiku_v3d_driconf));
++      driParseConfigFiles(
++         &haiku_v3d_option_cache, &haiku_v3d_option_info,
++         &(driConfigFileParseParams){.driverName = "v3d"});
++   }
++
++   struct pipe_screen_config config = {
++      .options = &haiku_v3d_option_cache,
++      .options_info = &haiku_v3d_option_info,
++   };
++
++   /* The screen keeps a duplicate of the descriptor: one node client per
++    * screen. */
++   struct pipe_screen *screen = v3d_drm_screen_create(fd, &config);
++   close(fd);
++   if (!screen)
++      fprintf(stderr, "egl/haiku: v3d_drm_screen_create failed, "
++                      "using software\n");
++   return screen;
++}
+diff --git a/src/egl/drivers/haiku/haiku_v3d.h b/src/egl/drivers/haiku/haiku_v3d.h
+new file mode 100644
+index 0000000..9f20182
+--- /dev/null
++++ b/src/egl/drivers/haiku/haiku_v3d.h
+@@ -0,0 +1,22 @@
++/*
++ * Copyright 2026, RenkuOS contributors.
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef HAIKU_V3D_H
++#define HAIKU_V3D_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct pipe_screen;
++
++/* NULL if there is no usable bcm2711_v3d render node. */
++struct pipe_screen *
++haiku_v3d_screen_create(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/egl/meson.build b/src/egl/meson.build
+index d6e8f7b..d4f6abe 100644
+--- a/src/egl/meson.build
++++ b/src/egl/meson.build
+@@ -142,6 +142,12 @@ elif with_platform_haiku
+     deps_for_egl += [driver_radeonsi, idep_xmlconfig]
+     link_for_egl += [libgalliumvl]
+   endif
++  if with_v3d_haiku and with_gallium_v3d
++    # RenkuOS: v3d on the bcm2711_v3d render node (RENKU_V3D=0 turns it off)
++    files_egl += files('drivers/haiku/haiku_v3d.c')
++    incs_for_egl += [inc_gallium_aux, include_directories('../gallium/auxiliary/pipe-loader')]
++    deps_for_egl += [driver_v3d, idep_xmlconfig, dep_v3d_haiku]
++  endif
+ elif with_platform_windows
+   c_args_for_egl += [
+     '-DEGLAPI=', '-DPUBLIC='
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 4d164c0bca3bf020d8b835a65a82964c9cf57130 Mon Sep 17 00:00:00 2001
+From: DruSatori <dru@druware.com>
+Date: Thu, 24 Dec 2026 23:11:36 -0500
+Subject: [PATCH 15/15] egl/haiku: offer the ES APIs in the config, and report
+ window sizes
+
+The display's only config had EGL_RENDERABLE_TYPE = EGL_OPENGL_BIT,
+although the display offers OpenGL ES too. eglChooseConfig() with
+EGL_OPENGL_ES2_BIT or EGL_OPENGL_ES3_BIT found no config, and an ES
+context created with the config failed with EGL_BAD_CONFIG
+(_eglInitContext checks the API against the config); ES programs
+worked only with EGL_NO_CONFIG_KHR. The config now has the display's
+client APIs as its renderable and conformant types, as the DRI driver
+does. The display offers ES 1 only when Mesa is built with it, and ES 2
+and 3 only with ES 2, so the config promises no API a context cannot
+be made for.
+
+eglQuerySurface() answered EGL_WIDTH and EGL_HEIGHT of a window surface
+with 0: nothing set the surface's size, only the framebuffer's. The
+driver now answers them from the window's current size (the
+BitmapHook), as the X11 platform asks its drawable. The buffers still
+follow the window at the next swap or eglMakeCurrent(), as before.
+
+Assisted-by: Claude Opus 5.5
+Signed-off-by: DruSatori <dru@druware.com>
+---
+ src/egl/drivers/haiku/egl_haiku.cpp | 39 ++++++++++++++++++++++++++---
+ 1 file changed, 35 insertions(+), 4 deletions(-)
+
+diff --git a/src/egl/drivers/haiku/egl_haiku.cpp b/src/egl/drivers/haiku/egl_haiku.cpp
+index 6cf0953..689f688 100644
+--- a/src/egl/drivers/haiku/egl_haiku.cpp
++++ b/src/egl/drivers/haiku/egl_haiku.cpp
+@@ -586,6 +586,26 @@ update_size(struct hgl_buffer *buffer)
+    }
+ }
+ 
++// Called via eglQuerySurface(). A window surface's size is its window's
++// size now, as on X11; nothing else keeps it (it stayed 0x0). The buffers
++// follow the window at the next swap or eglMakeCurrent(), as before.
++static EGLBoolean
++haiku_query_surface(_EGLDisplay *disp, _EGLSurface *surf, EGLint attribute,
++                    EGLint *value)
++{
++   if (surf->Type == EGL_WINDOW_BIT &&
++       (attribute == EGL_WIDTH || attribute == EGL_HEIGHT)) {
++      BitmapHook *hook = (BitmapHook *)haiku_egl_surface(surf)->fb->winsysContext;
++      if (hook != NULL) {
++         uint32_t width, height;
++         hook->GetSize(width, height);
++         surf->Width = width;
++         surf->Height = height;
++      }
++   }
++   return _eglQuerySurface(disp, surf, attribute, value);
++}
++
+ static EGLBoolean
+ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
+ {
+@@ -686,7 +706,11 @@ haiku_add_configs_for_visuals(_EGLDisplay *disp)
+    conf->base.NativeRenderable = EGL_TRUE; // Let's say yes
+    conf->base.NativeVisualID = 0;          // No visual
+    conf->base.NativeVisualType = EGL_NONE; // No visual
+-   conf->base.RenderableType = 0x8;
++   // Every API the display offers draws to every surface: a config without
++   // the ES bits made eglChooseConfig() find nothing for an ES program and
++   // eglCreateContext() fail with EGL_BAD_CONFIG (as the DRI driver does).
++   conf->base.RenderableType = disp->ClientAPIs;
++   conf->base.Conformant = disp->ClientAPIs;
+    conf->base.SampleBuffers = 0; // TODO: How to get the right value ?
+    conf->base.Samples = conf->base.SampleBuffers == 0 ? 0 : 0;
+    conf->base.DepthSize = 24;
+@@ -779,9 +803,15 @@ haiku_initialize_impl(_EGLDisplay *disp, void *platformDisplay)
+    disp->ClientAPIs = 0;
+    if (_eglIsApiValid(EGL_OPENGL_API))
+       disp->ClientAPIs |= EGL_OPENGL_BIT;
+-   if (_eglIsApiValid(EGL_OPENGL_ES_API))
+-      disp->ClientAPIs |=
+-         EGL_OPENGL_ES_BIT | EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT_KHR;
++   if (_eglIsApiValid(EGL_OPENGL_ES_API)) {
++      // only the ES versions this build has (the config offers them)
++#if HAVE_OPENGL_ES_1
++      disp->ClientAPIs |= EGL_OPENGL_ES_BIT;
++#endif
++#if HAVE_OPENGL_ES_2
++      disp->ClientAPIs |= EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT_KHR;
++#endif
++   }
+ 
+    disp->Extensions.KHR_no_config_context = EGL_TRUE;
+    disp->Extensions.KHR_surfaceless_context = EGL_TRUE;
+@@ -997,5 +1027,6 @@ extern "C" const _EGLDriver _eglDriver = {
+    .CreatePixmapSurface = haiku_create_pixmap_surface,
+    .CreatePbufferSurface = haiku_create_pbuffer_surface,
+    .DestroySurface = haiku_destroy_surface,
++   .QuerySurface = haiku_query_surface,
+    .SwapBuffers = haiku_swap_buffers,
+ };
+-- 
+2.54.0 (Apple Git-157)
+
+From 0885dc81261203f8e5f7519153db1291a50bb5af Mon Sep 17 00:00:00 2001
+From: DruSatori <dru@druware.com>
+Date: Fri, 25 Dec 2026 17:27:20 -0500
+Subject: [PATCH 16/16] egl/haiku: keep the last window size when the window
+ reports 0x0
+
+BitmapHook::GetSize() answers 0x0 when it cannot lock its window in
+time, for example during a resize. update_size() took that as the new
+size, so the next validation asked the software display target for a
+BBitmap of BRect(0, 0, 2^32 - 1, 2^32 - 1) ("bitmap bounds is much too
+large"), and eglQuerySurface() reported 0x0. Both now keep the last
+size until the window answers again.
+---
+ src/egl/drivers/haiku/egl_haiku.cpp | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/egl/drivers/haiku/egl_haiku.cpp b/src/egl/drivers/haiku/egl_haiku.cpp
+index 689f688f..21d88080 100644
+--- a/src/egl/drivers/haiku/egl_haiku.cpp
++++ b/src/egl/drivers/haiku/egl_haiku.cpp
+@@ -579,6 +579,11 @@ update_size(struct hgl_buffer *buffer)
+    if (buffer->winsysContext == NULL)
+       return;
+    ((BitmapHook *)buffer->winsysContext)->GetSize(newWidth, newHeight);
++   // GetSize() says 0x0 when it cannot lock the window in time (during a
++   // resize, for example): keep the last size then. A 0 size would ask the
++   // display target for a bitmap of 2^32 pixels.
++   if (newWidth == 0 || newHeight == 0)
++      return;
+    if (buffer->newWidth != newWidth || buffer->newHeight != newHeight) {
+       buffer->newWidth = newWidth;
+       buffer->newHeight = newHeight;
+@@ -599,8 +604,11 @@ haiku_query_surface(_EGLDisplay *disp, _EGLSurface *surf, EGLint attribute,
+       if (hook != NULL) {
+          uint32_t width, height;
+          hook->GetSize(width, height);
+-         surf->Width = width;
+-         surf->Height = height;
++         // 0x0: the window could not be asked (see update_size())
++         if (width != 0 && height != 0) {
++            surf->Width = width;
++            surf->Height = height;
++         }
+       }
+    }
+    return _eglQuerySurface(disp, surf, attribute, value);
+-- 
+2.54.0 (Apple Git-157)
+
