@@ -7582,3 +7582,53 @@ index f5d6a24..9aa2836 100644
 -- 
 2.56.1
 
+
+From 6f4a9a02dda1fff29e153b8bf73ce6b8292b323e Mon Sep 17 00:00:00 2001
+From: Lionel Touati <ltouati@gmail.com>
+Date: Wed, 23 Dec 2026 16:03:31 +0100
+Subject: [PATCH] pipebuffer,zink: guard pb_cache_deinit on uninitialized cache
+
+When zink_internal_create_screen() fails before zink_bo_init() runs (for example, when Venus/Vulkan is unavailable and EGL falls back to software rendering), zink_destroy_screen() calls zink_bo_deinit() -> pb_cache_deinit() on a zero-initialized pb_cache (buckets == NULL).
+
+On RenkuOS/Haiku (!UTIL_FUTEX_SUPPORTED), simple_mtx_t uses util_once_flag backed by pthread_once_t, where PTHREAD_ONCE_INIT is { -1 } and 0 means already initialized. Locking the uninitialized mutex in pb_cache_release_all_buffers() skips one-time init and calls pthread_mutex_lock() on a zeroed pthread_mutex_t, crashing in libroot.so with:
+  thread N tried to acquire kernel semaphore 0.
+  DEBUGGER: mutex->owner == -1
+
+Guard pb_cache_deinit() with if (!mgr->buckets) return; and match the existing pb_slabs.groups guard in zink_bo_deinit().
+
+Signed-off-by: Lionel Touati <ltouati@gmail.com>
+---
+ src/gallium/auxiliary/pipebuffer/pb_cache.c | 2 ++
+ src/gallium/drivers/zink/zink_bo.c          | 3 ++-
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/auxiliary/pipebuffer/pb_cache.c b/src/gallium/auxiliary/pipebuffer/pb_cache.c
+index 7fcb13b..4a80ab4 100644
+--- a/src/gallium/auxiliary/pipebuffer/pb_cache.c
++++ b/src/gallium/auxiliary/pipebuffer/pb_cache.c
+@@ -340,6 +340,8 @@ pb_cache_init(struct pb_cache *mgr, unsigned num_heaps,
+ void
+ pb_cache_deinit(struct pb_cache *mgr)
+ {
++   if (!mgr->buckets)
++      return;
+    pb_cache_release_all_buffers(mgr);
+    simple_mtx_destroy(&mgr->mutex);
+    FREE(mgr->buckets);
+diff --git a/src/gallium/drivers/zink/zink_bo.c b/src/gallium/drivers/zink/zink_bo.c
+index d78b7e3..efbc581 100644
+--- a/src/gallium/drivers/zink/zink_bo.c
++++ b/src/gallium/drivers/zink/zink_bo.c
+@@ -1437,7 +1437,8 @@ zink_bo_deinit(struct zink_screen *screen)
+ {
+    if (screen->pb.bo_slabs.groups)
+       pb_slabs_deinit(&screen->pb.bo_slabs);
+-   pb_cache_deinit(&screen->pb.bo_cache);
++   if (screen->pb.bo_cache.buckets)
++      pb_cache_deinit(&screen->pb.bo_cache);
+ }
+ 
+ static bool
+-- 
+2.53.0
+
