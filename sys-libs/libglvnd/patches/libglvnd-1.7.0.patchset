@@ -161,3 +161,47 @@ index e0430cb..8366d25 100644
 -- 
 2.47.3
 
+From 1797457131abfbbd3fd20f3da7161711dd734dcf Mon Sep 17 00:00:00 2001
+From: atomozero <bernardi.andrea@gmail.com>
+Date: Fri, 25 Dec 2026 00:42:24 +0100
+Subject: [PATCH 3/3] HGL: BGLView draws without erasing to the view color
+ first
+
+Every frame the renderer hands over covers the view, so the view color is
+transparent: erasing it to white before each bitmap flickers, visibly so
+with renderers that take longer than a screen refresh.
+
+Signed-off-by: atomozero <bernardi.andrea@gmail.com>
+---
+ src/HGL/GLView.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/HGL/GLView.cpp b/src/HGL/GLView.cpp
+index 8366d25..2539c6b 100644
+--- a/src/HGL/GLView.cpp
++++ b/src/HGL/GLView.cpp
+@@ -302,6 +302,10 @@ BGLView::BGLView(BRect rect, const char* name, ulong resizingMode, ulong mode,
+     if (fRenderer->Init() < B_OK) {
+         delete fRenderer;
+         fRenderer = NULL;
++    } else {
++        // every frame covers the view: no erasing to the view color first,
++        // which flickers with renderers slower than the screen
++        SetViewColor(B_TRANSPARENT_COLOR);
+     }
+ }
+ 
+@@ -321,6 +325,10 @@ BGLView::BGLView(BRect rect, char* name, ulong resizingMode, ulong mode,
+     if (fRenderer->Init() < B_OK) {
+         delete fRenderer;
+         fRenderer = NULL;
++    } else {
++        // every frame covers the view: no erasing to the view color first,
++        // which flickers with renderers slower than the screen
++        SetViewColor(B_TRANSPARENT_COLOR);
+     }
+ }
+ 
+-- 
+2.39.5
+
