@@ -6,7 +6,7 @@ Vulkan rendering to RenkuOS applications."
 HOMEPAGE="https://www.mesa3d.org/"
 COPYRIGHT="1999-2026 Brian Paul"
 LICENSE="MIT"
-REVISION="7"
+REVISION="8"
 SOURCE_URI="https://archive.mesa3d.org/mesa-${portVersion}.tar.xz"
 CHECKSUM_SHA256="4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961"
 PATCHES="mesa-$portVersion.patchset"
@@ -52,7 +52,9 @@ PROVIDES_eglvnd="
 	"
 REQUIRES_eglvnd="
 	mesa$secondaryArchSuffix == $portVersion base
+	lib:libexpat$secondaryArchSuffix
 	lib:libLLVM$secondaryArchSuffix
+	lib:libz$secondaryArchSuffix
 	"
 
 SUMMARY_lavapipe="Vulkan software rasteriser driver"
@@ -63,7 +65,9 @@ PROVIDES_lavapipe="
 	mesa${secondaryArchSuffix}_lavapipe = $portVersion
 	"
 REQUIRES_lavapipe="
+	lib:libexpat$secondaryArchSuffix
 	lib:libLLVM$secondaryArchSuffix >= $llvmMajor
+	lib:libz$secondaryArchSuffix
 	"
 # We require libglvnd_devel for now for clairity since there is no
 # libglvnd.so and mesa 22.x provides our devel:libGL
@@ -152,7 +156,8 @@ INSTALL()
 	# Configure Mesa EGL Vendor Renderer
 	cp "$portDir/additional-files/50_mesa.json" "$addOnsDir/opengl/egl_vendor.d/"
 	# Configure vulkan lavapipe render (Fix path)
-	sed -i "s/\/packages\/mesa-.*\/.self\/lib\/libvulkan_lvp.so/.\/libvulkan_lvp.so/" $addOnsDir/vulkan/icd.d/lvp_icd.x86_64.json
+	# (named after the CPU: lvp_icd.x86_64.json, lvp_icd.aarch64.json)
+	sed -i "s/\/packages\/mesa-.*\/.self\/lib\/libvulkan_lvp.so/.\/libvulkan_lvp.so/" $addOnsDir/vulkan/icd.d/lvp_icd.*.json
 
 	# Set some nice version info
 	appVersion=${portVersion//\./ }
@@ -176,7 +181,7 @@ INSTALL()
 	# lavapipe renderer package
 	packageEntries lavapipe \
 		"$addOnsDir/vulkan/icd.d/libvulkan_lvp.so" \
-		"$addOnsDir/vulkan/icd.d/lvp_icd.x86_64.json"
+		"$addOnsDir"/vulkan/icd.d/lvp_icd.*.json
 
 	# Remove empty directories from mesa package
 	rmdir "$addOnsDir/vulkan/icd.d"
