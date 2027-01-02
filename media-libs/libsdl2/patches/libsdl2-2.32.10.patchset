@@ -382,3 +382,76 @@ index 86c5d8a..6dc06f5 100644
 -- 
 2.52.0
 
+
+From b3c2c58679724c1d85c1f1ccf70c795ee9743cf5 Mon Sep 17 00:00:00 2001
+From: Ian Dumych <19998719+idumych@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 04:08:00 +0000
+Subject: haiku: implement SDL_GL_SetSwapInterval
+
+BGLView has no swap-interval call. On Renku its GL comes from
+libglvnd-renku over Mesa EGL, and the view's EGL surface is current
+while its context is, so set the interval with eglSwapInterval() on the
+current EGL display (libEGL.so.1 is loaded with dlopen). Before this,
+SetSwapInterval() returned SDL_Unsupported and games could not turn
+vsync off; GetSwapInterval() now returns the interval that was set.
+
+diff --git a/src/video/haiku/SDL_bopengl.cc b/src/video/haiku/SDL_bopengl.cc
+index 7afb5a9..cbfafcb 100644
+--- a/src/video/haiku/SDL_bopengl.cc
++++ b/src/video/haiku/SDL_bopengl.cc
+@@ -24,6 +24,7 @@
+ 
+ #include "SDL_bopengl.h"
+ 
++#include <dlfcn.h>
+ #include <unistd.h>
+ #include <KernelKit.h>
+ #include <OpenGLKit.h>
+@@ -154,14 +155,40 @@ void HAIKU_GL_DeleteContext(_THIS, SDL_GLContext context) {
+ }
+ 
+ 
++/* BGLView has no swap-interval call. Where its GL comes from EGL (libglvnd's
++   HGL BGLView on Mesa), the view's EGL surface is current while its context
++   is, so the interval goes to eglSwapInterval on the current display. */
++static int haiku_swap_interval = 1;
++
+ int HAIKU_GL_SetSwapInterval(_THIS, int interval) {
+-    /* TODO: Implement this, if necessary? */
+-    return SDL_Unsupported();
++    typedef void *(*GetCurrentDisplayFn)(void);
++    typedef unsigned int (*SwapIntervalFn)(void *, int);
++    static GetCurrentDisplayFn getCurrentDisplay = NULL;
++    static SwapIntervalFn swapInterval = NULL;
++    if (swapInterval == NULL) {
++        void *egl = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL);
++        if (egl != NULL) {
++            getCurrentDisplay = (GetCurrentDisplayFn)dlsym(egl, "eglGetCurrentDisplay");
++            swapInterval = (SwapIntervalFn)dlsym(egl, "eglSwapInterval");
++        }
++        if (getCurrentDisplay == NULL || swapInterval == NULL) {
++            swapInterval = NULL;
++            return SDL_Unsupported();
++        }
++    }
++    if (interval < 0) {
++        interval = -interval;   /* no adaptive vsync: plain vsync */
++    }
++    void *display = getCurrentDisplay();
++    if (display == NULL || !swapInterval(display, interval)) {
++        return SDL_SetError("eglSwapInterval failed");
++    }
++    haiku_swap_interval = interval;
++    return 0;
+ }
+ 
+ int HAIKU_GL_GetSwapInterval(_THIS) {
+-    /* TODO: Implement this, if necessary? */
+-    return 0;
++    return haiku_swap_interval;
+ }
+ 
+ 
+-- 
+2.54.0
+
