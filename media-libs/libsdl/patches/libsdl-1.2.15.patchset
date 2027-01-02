@@ -778,3 +778,173 @@ index 07f16b5..163b0a6 100644
 -- 
 2.26.0
 
+
+From 61e7ed69dd69dccb214b3c87cf49fb598c9c1d0c Mon Sep 17 00:00:00 2001
+From: Ian Dumych <19998719+idumych@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 04:09:01 +0000
+Subject: bwindow: honour SDL_GL_SWAP_CONTROL
+
+BGLView has no swap-interval call. On Renku its GL comes from
+libglvnd-renku over Mesa EGL, and the view's EGL surface is current
+while the view is locked, so after the first SDL_GL_SwapBuffers() of
+each video mode set the interval with eglSwapInterval() on the current
+EGL display (libEGL.so.1 is loaded with dlopen). SDL_GL_GetAttribute()
+reports the value. Before, the attribute was ignored, so OpenArena's
+r_swapInterval 0 could not turn vsync off.
+
+diff --git a/src/video/bwindow/SDL_sysvideo.cc b/src/video/bwindow/SDL_sysvideo.cc
+index 163b0a6..fb86ff8 100644
+--- a/src/video/bwindow/SDL_sysvideo.cc
++++ b/src/video/bwindow/SDL_sysvideo.cc
+@@ -23,6 +23,7 @@
+ 
+ /* BWindow based framebuffer implementation */
+ 
++#include <dlfcn.h>
+ #include <unistd.h>
+ 
+ #include "SDL_BWin.h"
+@@ -40,6 +41,9 @@ extern "C" {
+ #include "SDL_sysyuv.h"
+ #include "../blank_cursor.h"
+ 
++/* SDL_GL_SWAP_CONTROL has been passed to EGL for the current video mode */
++static int be_gl_swap_control_applied = 0;
++
+ #define BEOS_HIDDEN_SIZE	32	/* starting hidden window size */
+ 
+ /* Initialization/Query functions */
+@@ -555,6 +559,9 @@ SDL_Surface *BE_SetVideoMode(_THIS, SDL_Surface *current,
+ 
+ 	if ( flags & SDL_OPENGL ) {
+ 		current->flags |= SDL_OPENGL;
++#if SDL_VIDEO_OPENGL
++		be_gl_swap_control_applied = 0;
++#endif
+ 		current->pitch = 0;
+ 		current->pixels = NULL;
+ 		_this->UpdateRects = NULL;
+@@ -792,6 +799,9 @@ int BE_GL_GetAttribute(_THIS, SDL_GLattr attrib, int* value)
+ 		case SDL_GL_ACCUM_ALPHA_SIZE:
+ 			glGetIntegerv(GL_ACCUM_ALPHA_BITS, (GLint*)value);
+ 			break;
++		case SDL_GL_SWAP_CONTROL:
++			*value = _this->gl_config.swap_control;
++			break;
+ 		case SDL_GL_STEREO:
+ 		case SDL_GL_MULTISAMPLEBUFFERS:
+ 		case SDL_GL_MULTISAMPLESAMPLES:
+@@ -808,9 +818,35 @@ int BE_GL_MakeCurrent(_THIS)
+ 	return 0;
+ }
+ 
++/* BGLView has no swap-interval call. Where its GL comes from EGL (libglvnd's
++   HGL BGLView on Mesa), the view's EGL surface is current while the view is
++   locked, so SDL_GL_SWAP_CONTROL goes to eglSwapInterval on the current
++   display, once per video mode (each mode makes a new view). */
++
++static void BE_GL_ApplySwapControl(int interval)
++{
++	typedef void *(*GetCurrentDisplayFn)(void);
++	typedef unsigned int (*SwapIntervalFn)(void *, int);
++	void *egl = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL);
++	if (egl == NULL)
++		return;
++	GetCurrentDisplayFn getCurrentDisplay = (GetCurrentDisplayFn)dlsym(egl, "eglGetCurrentDisplay");
++	SwapIntervalFn swapInterval = (SwapIntervalFn)dlsym(egl, "eglSwapInterval");
++	if (getCurrentDisplay != NULL && swapInterval != NULL) {
++		void *display = getCurrentDisplay();
++		if (display != NULL)
++			swapInterval(display, interval);
++	}
++	dlclose(egl);
++}
++
+ void BE_GL_SwapBuffers(_THIS)
+ {
+ 	SDL_Win->SwapBuffers();
++	if (!be_gl_swap_control_applied && _this->gl_config.swap_control >= 0) {
++		be_gl_swap_control_applied = 1;
++		BE_GL_ApplySwapControl(_this->gl_config.swap_control);
++	}
+ }
+ #endif
+ 
+-- 
+2.54.0
+
+
+From 5c6b4780948b0b0482bf09cab8ec4c7a9b78e5be Mon Sep 17 00:00:00 2001
+From: Ian Dumych <19998719+idumych@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 04:09:01 +0000
+Subject: bwindow: release the GL lock on the thread that holds it
+
+The thread that sets the video mode locks the BGLView and keeps it
+locked. ~SDL_BWin runs on the window thread and called UnlockGL()
+there, which ends in debugger() (BGLView/BLocker unlocked from the
+wrong thread): OpenArena crashed on every quit. Unlock in Quit(), which
+SDL_Quit() calls from the thread holding the lock, and only ever from
+that thread.
+
+diff --git a/src/video/bwindow/SDL_BWin.h b/src/video/bwindow/SDL_BWin.h
+index 3eb4c55..43448bd 100644
+--- a/src/video/bwindow/SDL_BWin.h
++++ b/src/video/bwindow/SDL_BWin.h
+@@ -56,6 +56,7 @@ public:
+ 		the_view = NULL;
+ #if SDL_VIDEO_OPENGL
+ 		SDL_GLView = NULL;
++		gl_locker = -1;
+ #endif
+ 		SDL_View = NULL;
+ 		Unlock();
+@@ -68,7 +69,11 @@ public:
+ 		if ( the_view ) {
+ #if SDL_VIDEO_OPENGL
+ 			if ( the_view == SDL_GLView ) {
+-				SDL_GLView->UnlockGL();
++				/* The window thread runs this destructor; the GL lock
++				   belongs to the thread that set the video mode and is
++				   normally released in Quit(). BGLView::UnlockGL() from
++				   another thread ends in debugger(). */
++				ReleaseGL();
+ 			}
+ #endif
+ 			RemoveChild(the_view);
+@@ -126,6 +131,7 @@ public:
+ 				}
+ 				AddChild(SDL_GLView);
+ 				SDL_GLView->LockGL();
++				gl_locker = find_thread(NULL);
+ 				the_view = SDL_GLView;
+ 			}
+ #else
+@@ -230,6 +236,10 @@ public:
+ 		return(true);	/* Close the app window */
+ 	}
+ 	virtual void Quit() {
++#if SDL_VIDEO_OPENGL
++		/* SDL_Quit() calls this from the thread that holds the GL lock */
++		ReleaseGL();
++#endif
+ 		if (!IsLocked())
+ 			Lock();
+ 		BDirectWindow::Quit();
+@@ -283,6 +293,14 @@ public:
+ private:
+ #if SDL_VIDEO_OPENGL
+ 	BGLView *SDL_GLView;
++	thread_id gl_locker;	/* thread holding SDL_GLView's GL lock, or -1 */
++	/* Drop the GL lock, but only from the thread that holds it. */
++	void ReleaseGL(void) {
++		if ( SDL_GLView != NULL && gl_locker >= 0 && gl_locker == find_thread(NULL) ) {
++			SDL_GLView->UnlockGL();
++			gl_locker = -1;
++		}
++	}
+ #endif
+ 	SDL_BView *SDL_View;
+ 	BView *the_view;
+-- 
+2.54.0
+
