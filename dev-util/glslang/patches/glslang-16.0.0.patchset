@@ -1,4 +1,4 @@
-From 6591f2be7f977d296bfb748b2bb2c0c38cee4a13 Mon Sep 17 00:00:00 2001
+From 0cfdc852fb1a00f88fa1a216171607ef0d17801c Mon Sep 17 00:00:00 2001
 From: Augustin Cavalier <waddlesplash@gmail.com>
 Date: Wed, 31 Dec 2025 15:37:20 -0500
 Subject: HACK: Don't finalize in the command-line tool to avoid
@@ -28,5 +28,49 @@ index 7734bb8..3ccaffc 100644
  
      if (CompileFailed.load())
 -- 
-2.52.0
+2.54.0
+
+
+From 17d4fa6c52e8ca85aaa9730825096d4d2b95f5fd Mon Sep 17 00:00:00 2001
+From: Ian Dumych <19998719+idumych@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 03:57:07 +0000
+Subject: Deep-copy retargeted symbol names when cloning a symbol table level.
+
+With a reference-counted std::string (libstdc++'s old ABI, which Haiku
+uses), TSymbolTableLevel::clone() copied retargetedSymbols by sharing the
+source strings' storage. That storage is in the built-in pool allocator,
+which InitializeSymbolTables() deletes once the shared tables are copied,
+so ShFinalize() later read freed memory and crashed in
+~TSymbolTableLevel(). Copy the characters instead, and re-point the
+retargeted names from the new level's own list.
+
+diff --git a/glslang/MachineIndependent/SymbolTable.cpp b/glslang/MachineIndependent/SymbolTable.cpp
+index dbcd575..1be70f5 100644
+--- a/glslang/MachineIndependent/SymbolTable.cpp
++++ b/glslang/MachineIndependent/SymbolTable.cpp
+@@ -454,8 +454,12 @@ TSymbolTableLevel* TSymbolTableLevel::clone() const
+     symTableLevel->anonId = anonId;
+     symTableLevel->thisLevel = thisLevel;
+     symTableLevel->retargetedSymbols.clear();
++    // Copy the characters, not the strings: with a reference-counted
++    // std::string (the old libstdc++ ABI, used on Haiku) a copy shares the
++    // source's storage, which lives in the built-in pool that is freed once
++    // the shared tables are copied; ShFinalize then read freed memory.
+     for (auto &s : retargetedSymbols) {
+-        symTableLevel->retargetedSymbols.push_back({s.first, s.second});
++        symTableLevel->retargetedSymbols.push_back({TString(s.first.c_str()), TString(s.second.c_str())});
+     }
+     std::vector<bool> containerCopied(anonId, false);
+     tLevel::const_iterator iter;
+@@ -482,7 +486,7 @@ TSymbolTableLevel* TSymbolTableLevel::clone() const
+         }
+     }
+     // Now point retargeted symbols to the newly created versions of them
+-    for (auto &s : retargetedSymbols) {
++    for (auto &s : symTableLevel->retargetedSymbols) {
+         TSymbol* sym = symTableLevel->find(s.second);
+         if (!sym)
+             continue;
+-- 
+2.54.0
 
